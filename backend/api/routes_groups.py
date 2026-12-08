@@ -1,0 +1,470 @@
+"""Daire/Şirket havuz kotaları (subscriber_groups) ve misafir araç geçişleri (guest_passes) API'leri."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any, Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import and_, delete, insert, select, update
+from sqlalchemy.exc import IntegrityError
+
+from core import edition_manager
+from core.anpr_engine import format_plate, normalize_foreign_plate, normalize_plate
+from core.parking_service import now_local
+from database import db
+from state import ctx
+
+router = APIRouter(prefix="/api", tags=["groups-guest-passes"])
+_pool_deps = [Depends(edition_manager.require_feature("feature_pool_quotas", "Blok & Daire / Şirket Havuzu"))]
+_guest_deps = [Depends(edition_manager.require_feature("feature_guest_passes", "Misafir Araç Geçişi"))]
+
+SB = db.site_blocks
+SG = db.subscriber_groups
+GP = db.guest_passes
+SUB = db.subscribers
+PS = db.parking_sessions
+
+
+def _engine():
+    try:
+        return db.get_engine()
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+def _emit(event: str, data: Any):
+    if ctx.service is not None:
+        ctx.service.emit(event, data)
+
+
+def _normalize_any_plate(raw: str) -> str:
+    norm = normalize_plate(raw) or normalize_foreign_plate(raw)
+    if norm is None:
+        raise ValueError(f"Geçersiz plaka formatı: {raw}")
+    return norm
+
+
+# ================================================================== BLOKLAR (Site / Plaza)
+class BlockIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    block_type: Literal["RESIDENCE", "COMMERCIAL"] = "RESIDENCE"
+    default_quota: int = Field(1, ge=1, le=500)
+    default_overflow_policy: Literal["HOURLY_TARIFF", "BLOCK_ENTRY"] = "BLOCK_ENTRY"
+    sort_order: int = Field(0, ge=0, le=9999)
+    is_active: bool = True
+
+    @model_validator(mode="after")
+    def _clean(self):
+        self.name = self.name.strip()
+        if not self.name:
+            raise ValueError("Blok adı boş olamaz")
+        return self
+
+
+class BulkUnitsIn(BaseModel):
+    prefix: str = Field("Daire", max_length=32)
+    start_no: int = Field(1, ge=1, le=9999)
+    end_no: int = Field(10, ge=1, le=9999)
+    max_concurrent_vehicles: Optional[int] = Field(default=None, ge=1, le=500)
+    overflow_policy: Optional[Literal["HOURLY_TARIFF", "BLOCK_ENTRY"]] = None
+
+    @model_validator(mode="after")
+    def _check(self):
+        self.prefix = (self.prefix or "").strip()[:32]
+        if self.end_no < self.start_no:
+            raise ValueError("Bitiş numarası başlangıçtan küçük olamaz")
+        if (self.end_no - self.start_no + 1) > 200:
+            raise ValueError("Tek seferde en fazla 200 daire/ofis üretilebilir")
+        return self
+
+
+def _load_blocks_with_stats(conn) -> list[dict]:
+    blocks = conn.execute(select(SB).order_by(SB.c.sort_order.asc(), SB.c.name.asc())).all()
+    if not blocks:
+        return []
+    groups = _load_groups_with_occupancy(conn)
+    by_block: dict[int, list[dict]] = {}
+    for g in groups:
+        bid = g.get("block_id")
+        if bid is not None:
+            by_block.setdefault(int(bid), []).append(g)
+
+    out: list[dict] = []
+    for b in blocks:
+        bid = int(b.id)
+        units = by_block.get(bid, [])
+        d = dict(b._mapping)
+        d["id"] = bid
+        d["is_active"] = bool(d["is_active"])
+        d["default_quota"] = int(d.get("default_quota") or 1)
+        d["sort_order"] = int(d.get("sort_order") or 0)
+        d["unit_count"] = len(units)
+        d["member_count"] = sum(int(u.get("member_count") or 0) for u in units)
+        d["active_count"] = sum(int(u.get("active_count") or 0) for u in units)
+        d["total_quota"] = sum(int(u.get("max_concurrent_vehicles") or 0) for u in units)
+        out.append(d)
+    return out
+
+
+@router.get("/blocks", dependencies=_pool_deps)
+def list_blocks():
+    with _engine().connect() as conn:
+        return _load_blocks_with_stats(conn)
+
+
+@router.post("/blocks", dependencies=_pool_deps)
+def create_block(body: BlockIn):
+    now_ts = now_local()
+    try:
+        with _engine().begin() as conn:
+            res = conn.execute(insert(SB).values(**body.model_dump(), created_at=now_ts))
+            bid = int(res.inserted_primary_key[0])
+            created = next(b for b in _load_blocks_with_stats(conn) if b["id"] == bid)
+    except IntegrityError as exc:
+        raise HTTPException(409, f"'{body.name}' bloğu zaten kayıtlı.") from exc
+    _emit("GROUPS_CHANGED", {"block_id": bid})
+    return created
+
+
+@router.put("/blocks/{block_id}", dependencies=_pool_deps)
+def update_block(block_id: int, body: BlockIn):
+    try:
+        with _engine().begin() as conn:
+            res = conn.execute(update(SB).where(SB.c.id == block_id).values(**body.model_dump()))
+            if res.rowcount == 0:
+                raise HTTPException(404, "Blok bulunamadı")
+            updated = next(b for b in _load_blocks_with_stats(conn) if b["id"] == block_id)
+    except IntegrityError as exc:
+        raise HTTPException(409, f"'{body.name}' bloğu zaten kayıtlı.") from exc
+    _emit("GROUPS_CHANGED", {"block_id": block_id})
+    return updated
+
+
+@router.delete("/blocks/{block_id}", dependencies=_pool_deps)
+def delete_block(block_id: int):
+    with _engine().begin() as conn:
+        conn.execute(update(SG).where(SG.c.block_id == block_id).values(block_id=None))
+        res = conn.execute(delete(SB).where(SB.c.id == block_id))
+        if res.rowcount == 0:
+            raise HTTPException(404, "Blok bulunamadı")
+    _emit("GROUPS_CHANGED", {"block_id": block_id})
+    return {"deleted": True, "id": block_id}
+
+
+@router.post("/blocks/{block_id}/bulk-units", dependencies=_pool_deps)
+def bulk_create_units(block_id: int, body: BulkUnitsIn):
+    now_ts = now_local()
+    created = 0
+    skipped = 0
+    with _engine().begin() as conn:
+        blk = conn.execute(select(SB).where(SB.c.id == block_id)).first()
+        if blk is None:
+            raise HTTPException(404, "Blok bulunamadı")
+        existing_rows = conn.execute(
+            select(SG.c.unit_no, SG.c.name).where(SG.c.block_id == block_id)
+        ).all()
+        existing_units = {(r.unit_no or "").strip().lower() for r in existing_rows if r.unit_no}
+        existing_names = {(r.name or "").strip().lower() for r in existing_rows}
+
+        g_type = "RESIDENCE_UNIT" if (blk.block_type or "").upper() == "RESIDENCE" else "CORPORATE"
+        quota = int(body.max_concurrent_vehicles or blk.default_quota or 1)
+        policy = (body.overflow_policy or blk.default_overflow_policy or "BLOCK_ENTRY").upper()
+
+        rows_to_insert: list[dict[str, Any]] = []
+        for num in range(body.start_no, body.end_no + 1):
+            unit_lbl = f"{body.prefix} {num}".strip() if body.prefix else str(num)
+            full_name = f"{blk.name} - {unit_lbl}"[:120]
+            if unit_lbl.lower() in existing_units or full_name.lower() in existing_names:
+                skipped += 1
+                continue
+            rows_to_insert.append(
+                {
+                    "block_id": block_id,
+                    "unit_no": unit_lbl[:32],
+                    "name": full_name,
+                    "group_type": g_type,
+                    "max_concurrent_vehicles": quota,
+                    "overflow_policy": policy,
+                    "is_active": True,
+                    "created_at": now_ts,
+                }
+            )
+            created += 1
+        if rows_to_insert:
+            conn.execute(insert(SG), rows_to_insert)
+
+    _emit("GROUPS_CHANGED", {"block_id": block_id, "bulk_created": created})
+    return {"block_id": block_id, "created": created, "skipped": skipped}
+
+
+# ================================================================== HAVUZ GRUPLARI
+class GroupIn(BaseModel):
+    name: str = Field("", max_length=120)
+    block_id: Optional[int] = Field(default=None, ge=1)
+    unit_no: Optional[str] = Field(default=None, max_length=32)
+    group_type: Literal["RESIDENCE_UNIT", "CORPORATE"] = "CORPORATE"
+    max_concurrent_vehicles: int = Field(1, ge=1, le=500)
+    overflow_policy: Literal["HOURLY_TARIFF", "BLOCK_ENTRY"] = "HOURLY_TARIFF"
+    contact_name: Optional[str] = Field(default=None, max_length=100)
+    contact_phone: Optional[str] = Field(default=None, max_length=25)
+    tax_id: Optional[str] = Field(default=None, max_length=11)
+    is_active: bool = True
+
+    @model_validator(mode="after")
+    def _clean(self):
+        self.name = (self.name or "").strip()
+        if self.unit_no is not None:
+            self.unit_no = self.unit_no.strip()[:32] or None
+        if not self.name and not (self.block_id is not None and self.unit_no):
+            raise ValueError("Grup/Daire adı veya Blok + Daire No girilmelidir")
+        if self.contact_name is not None:
+            self.contact_name = self.contact_name.strip() or None
+        if self.contact_phone is not None:
+            self.contact_phone = self.contact_phone.strip() or None
+        if self.tax_id is not None:
+            digits = "".join(ch for ch in self.tax_id.strip() if ch.isdigit())
+            self.tax_id = digits or None
+        return self
+
+
+def _load_groups_with_occupancy(
+    conn,
+    group_id: int | None = None,
+    block_id: int | None = None,
+) -> list[dict]:
+    stmt = select(SG).order_by(SG.c.name)
+    if group_id is not None:
+        stmt = stmt.where(SG.c.id == group_id)
+    elif block_id is not None:
+        if block_id == 0:
+            stmt = stmt.where(SG.c.block_id.is_(None))
+        else:
+            stmt = stmt.where(SG.c.block_id == block_id)
+    groups = conn.execute(stmt).all()
+    if not groups:
+        return []
+
+    block_names = {
+        int(b.id): b.name
+        for b in conn.execute(select(SB.c.id, SB.c.name)).all()
+    }
+
+    gids = [int(g.id) for g in groups]
+    sub_rows = conn.execute(
+        select(SUB.c.id, SUB.c.group_id, SUB.c.plate_number, SUB.c.owner_name).where(SUB.c.group_id.in_(gids))
+    ).all()
+    members_by_group: dict[int, list[dict]] = {gid: [] for gid in gids}
+    sub_to_group: dict[int, int] = {}
+    for sr in sub_rows:
+        gid = int(sr.group_id)
+        sub_to_group[int(sr.id)] = gid
+        members_by_group.setdefault(gid, []).append(
+            {
+                "id": int(sr.id),
+                "plate_number": sr.plate_number,
+                "plate_display": format_plate(sr.plate_number),
+                "owner_name": sr.owner_name or "",
+            }
+        )
+
+    active_by_group: dict[int, list[dict]] = {gid: [] for gid in gids}
+    if sub_to_group:
+        sess_rows = conn.execute(
+            select(PS.c.id, PS.c.plate_number, PS.c.entry_time, PS.c.subscriber_id)
+            .where(and_(PS.c.status == "ACTIVE", PS.c.subscriber_id.in_(list(sub_to_group.keys()))))
+            .order_by(PS.c.entry_time.desc())
+        ).all()
+        for ar in sess_rows:
+            gid = sub_to_group.get(int(ar.subscriber_id))
+            if gid is not None:
+                active_by_group.setdefault(gid, []).append(
+                    {
+                        "session_id": int(ar.id),
+                        "plate_number": ar.plate_number,
+                        "plate_display": format_plate(ar.plate_number),
+                        "entry_time": ar.entry_time.isoformat() if ar.entry_time else None,
+                    }
+                )
+
+    out: list[dict] = []
+    for g in groups:
+        gid = int(g.id)
+        active_list = active_by_group.get(gid, [])
+        members = members_by_group.get(gid, [])
+        d = dict(g._mapping)
+        bid = getattr(g, "block_id", None)
+        d["id"] = gid
+        d["block_id"] = int(bid) if bid is not None else None
+        d["block_name"] = block_names.get(int(bid)) if bid is not None else None
+        d["unit_no"] = getattr(g, "unit_no", None)
+        d["is_active"] = bool(d["is_active"])
+        d["max_concurrent_vehicles"] = int(d.get("max_concurrent_vehicles") or 1)
+        d["member_count"] = len(members)
+        d["members"] = members
+        d["active_count"] = len(active_list)
+        d["active_plates"] = active_list
+        out.append(d)
+    return out
+
+
+@router.get("/groups", dependencies=_pool_deps)
+def list_groups(block_id: Optional[int] = Query(None, ge=0)):
+    with _engine().connect() as conn:
+        return _load_groups_with_occupancy(conn, block_id=block_id)
+
+
+def _prepare_group_payload(conn, body: GroupIn) -> dict[str, Any]:
+    payload = body.model_dump()
+    if body.block_id is not None:
+        blk = conn.execute(select(SB).where(SB.c.id == body.block_id)).first()
+        if blk is None:
+            raise HTTPException(404, "Seçilen blok bulunamadı")
+        if not payload["name"] and body.unit_no:
+            payload["name"] = f"{blk.name} - {body.unit_no}"[:120]
+    if not payload["name"]:
+        raise HTTPException(400, "Daire / Grup adı boş olamaz")
+    return payload
+
+
+@router.post("/groups", dependencies=_pool_deps)
+def create_group(body: GroupIn):
+    now_ts = now_local()
+    with _engine().begin() as conn:
+        payload = _prepare_group_payload(conn, body)
+        res = conn.execute(insert(SG).values(**payload, created_at=now_ts))
+        gid = int(res.inserted_primary_key[0])
+        created = _load_groups_with_occupancy(conn, gid)[0]
+    _emit("GROUPS_CHANGED", {"id": gid})
+    return created
+
+
+@router.put("/groups/{group_id}", dependencies=_pool_deps)
+def update_group(group_id: int, body: GroupIn):
+    with _engine().begin() as conn:
+        payload = _prepare_group_payload(conn, body)
+        res = conn.execute(update(SG).where(SG.c.id == group_id).values(**payload))
+        if res.rowcount == 0:
+            raise HTTPException(404, "Havuz grubu bulunamadı")
+        updated = _load_groups_with_occupancy(conn, group_id)[0]
+    _emit("GROUPS_CHANGED", {"id": group_id})
+    return updated
+
+
+@router.delete("/groups/{group_id}", dependencies=_pool_deps)
+def delete_group(group_id: int):
+    with _engine().begin() as conn:
+        conn.execute(update(SUB).where(SUB.c.group_id == group_id).values(group_id=None))
+        res = conn.execute(delete(SG).where(SG.c.id == group_id))
+        if res.rowcount == 0:
+            raise HTTPException(404, "Havuz grubu bulunamadı")
+    _emit("GROUPS_CHANGED", {"id": group_id})
+    return {"deleted": True, "id": group_id}
+
+
+# ================================================================== MİSAFİR GEÇİŞLERİ
+class GuestPassIn(BaseModel):
+    plate_number: str = Field(..., min_length=4, max_length=20)
+    host_name: str = Field(..., min_length=2, max_length=100)
+    pass_type: Literal["FREE_WINDOW", "DISCOUNT_MINUTES", "SINGLE_EXIT"] = "FREE_WINDOW"
+    discount_minutes: int = Field(0, ge=0, le=10080)
+    hours: Optional[int] = Field(default=None, ge=1, le=720)
+    valid_from: Optional[datetime] = None
+    valid_until: Optional[datetime] = None
+    created_by: str = Field("OPERATOR", max_length=64)
+
+    @model_validator(mode="after")
+    def _validate(self):
+        self.plate_number = _normalize_any_plate(self.plate_number)
+        self.host_name = self.host_name.strip()
+        now_ts = now_local()
+        if self.valid_from is not None:
+            vf = self.valid_from.replace(tzinfo=None, microsecond=0)
+            if abs((vf - now_ts).total_seconds()) <= 180:
+                vf = now_ts - timedelta(seconds=5)
+            self.valid_from = vf
+        else:
+            self.valid_from = now_ts - timedelta(seconds=5)
+
+        if self.valid_until is not None and self.hours is None:
+            self.valid_until = self.valid_until.replace(tzinfo=None, microsecond=0)
+        else:
+            hrs = int(self.hours or 24)
+            self.valid_until = now_ts + timedelta(hours=hrs)
+
+        if self.valid_until < self.valid_from:
+            raise ValueError("Bitiş zamanı başlangıçtan önce olamaz")
+        if self.pass_type == "DISCOUNT_MINUTES" and self.discount_minutes <= 0:
+            raise ValueError("İndirim tipi için discount_minutes > 0 olmalıdır")
+        if self.pass_type != "DISCOUNT_MINUTES":
+            self.discount_minutes = 0
+        self.created_by = (self.created_by or "OPERATOR").strip()[:64]
+        return self
+
+
+def _guest_pass_out(row, now_ts: datetime | None = None) -> dict:
+    ref = now_ts or now_local()
+    d = dict(row._mapping)
+    d["plate_display"] = format_plate(d["plate_number"])
+    d["is_used"] = bool(d["is_used"])
+    if d.get("receipt_amount") is not None:
+        d["receipt_amount"] = round(float(d["receipt_amount"]), 2)
+    if d.get("waived_amount") is not None:
+        d["waived_amount"] = round(float(d["waived_amount"]), 2)
+    d["is_expired"] = bool(d["valid_until"] < ref)
+    d["is_effective"] = (not d["is_used"]) and (d["valid_from"] <= ref + timedelta(seconds=60) <= d["valid_until"] + timedelta(seconds=60))
+    return d
+
+
+@router.get("/guest-passes", dependencies=_guest_deps)
+def list_guest_passes(
+    active_only: bool = Query(False),
+    q: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=1000),
+):
+    now_ts = now_local()
+    stmt = select(GP).order_by(GP.c.id.desc()).limit(limit)
+    if active_only:
+        stmt = stmt.where(and_(GP.c.is_used.is_(False), GP.c.valid_until >= now_ts))
+    if q:
+        term = "".join(ch for ch in q.upper() if ch.isalnum())
+        stmt = stmt.where(GP.c.plate_number.like(f"%{term}%") | GP.c.host_name.like(f"%{q}%"))
+    with _engine().connect() as conn:
+        rows = conn.execute(stmt).all()
+    return [_guest_pass_out(r, now_ts) for r in rows]
+
+
+@router.post("/guest-passes", dependencies=_guest_deps)
+def create_guest_pass(body: GuestPassIn):
+    now_ts = now_local()
+    with _engine().begin() as conn:
+        res = conn.execute(
+            insert(GP).values(
+                plate_number=body.plate_number,
+                host_name=body.host_name,
+                pass_type=body.pass_type,
+                discount_minutes=body.discount_minutes,
+                valid_from=body.valid_from,
+                valid_until=body.valid_until,
+                is_used=False,
+                created_by=body.created_by,
+                created_at=now_ts,
+            )
+        )
+        pid = int(res.inserted_primary_key[0])
+        row = conn.execute(select(GP).where(GP.c.id == pid)).first()
+    _emit("GUEST_PASSES_CHANGED", {"id": pid, "plate_number": body.plate_number})
+    _emit("SESSIONS_CHANGED", {})
+    return _guest_pass_out(row, now_ts)
+
+
+@router.delete("/guest-passes/{pass_id}", dependencies=_guest_deps)
+def delete_guest_pass(pass_id: int):
+    with _engine().begin() as conn:
+        conn.execute(delete(db.validation_receipts).where(db.validation_receipts.c.guest_pass_id == pass_id))
+        res = conn.execute(delete(GP).where(GP.c.id == pass_id))
+        if res.rowcount == 0:
+            raise HTTPException(404, "Misafir geçiş kaydı bulunamadı")
+    _emit("GUEST_PASSES_CHANGED", {"id": pass_id})
+    _emit("SESSIONS_CHANGED", {})
+    return {"deleted": True, "id": pass_id}

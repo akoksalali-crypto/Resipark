@@ -1,0 +1,41 @@
+# Python / Backend
+backend/.venv/
+backend/.env
+backend/**/__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/.pytest_cache/
+backend/storage/captures/
+backend/storage/backups/
+backend/storage/logs/
+backend/storage/mock/
+backend/storage/smartpark_tray.ico
+backend/models/easyocr/
+kernel.errors.txt
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# Flutter / Frontend / Build outputs
+frontend/build/
+frontend/.dart_tool/
+frontend/.idea/
+frontend/server.json
+frontend/windows/flutter/ephemeral/
+management_pc_client/
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Installer / Build artifacts
+dist/
+installer/.build-venv/
+installer/build/
+installer/dist/
+installer/staged_models/

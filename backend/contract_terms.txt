@@ -1,0 +1,3 @@
+Abonelik yalnızca kayıtlı ana ve aktif ikame plakalar için geçerlidir; plaka tanıma ile otomatik geçiş sağlanır.
+Geçerlilik bitiminde yenilenmeyen araç çıkışları güncel saatlik otopark tarifesinden ücretlendirilir.
+Araç içinde bırakılan kıymetli eşyalardan işletme sorumlu değildir; veriler KVKK kapsamında işlenir.
