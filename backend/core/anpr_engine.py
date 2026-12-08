@@ -6,9 +6,12 @@ devam eder.
 """
 from __future__ import annotations
 
+import importlib
 import logging
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -262,6 +265,9 @@ class ANPREngine:
         self._ocr_kind = "none"
         self.allow_foreign_plates = True
         self.status_message = "Yüklenmedi"
+        self._auto_install_attempted = False
+        self._yolo_missing_pkg = False
+        self._ocr_missing_pkg = False
         self._neg_blue_cache: dict[tuple[int, int, int, int, int, int], tuple[float, object]] = {}
         self._last_fast_region: tuple[str, float] | None = None
 
@@ -284,14 +290,82 @@ class ANPREngine:
             "message": self.status_message,
         }
 
+    def _can_auto_install(self) -> bool:
+        return bool(
+            config.ANPR_AUTO_INSTALL
+            and not config.IS_FROZEN
+            and not self._auto_install_attempted
+            and config.REQUIREMENTS_AI_PATH.is_file()
+        )
+
+    @staticmethod
+    def _tail_output(stdout: str | None, stderr: str | None, max_lines: int = 8) -> str:
+        combined = "\n".join(part.strip() for part in (stderr, stdout) if part and part.strip())
+        if not combined:
+            return "ayrıntı yok"
+        lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+        return " | ".join(lines[-max_lines:])
+
+    def _auto_install_ai_deps(self) -> bool:
+        """Eksik ANPR/OCR bağımlılıklarını requirements-ai.txt üzerinden otomatik kurar."""
+        self._auto_install_attempted = True
+        self.status_message = "ANPR/OCR paketleri otomatik kuruluyor..."
+        commands: list[list[str]] = [
+            [sys.executable, "-m", "pip", "install", "-r", str(config.REQUIREMENTS_AI_PATH)]
+        ]
+        if config.OCR_ENGINE == "paddle":
+            commands.append([sys.executable, "-m", "pip", "install", "paddlepaddle>=2.6", "paddleocr>=2.7"])
+
+        log.info("ANPR: Eksik AI/OCR bağımlılıkları otomatik kuruluyor (%s)...", config.REQUIREMENTS_AI_PATH)
+        ok = True
+        try:
+            for cmd in commands:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=900, check=False)
+                if res.returncode != 0:
+                    ok = False
+                    detail = self._tail_output(res.stdout, res.stderr)
+                    py_hint = (
+                        " (Not: Python 3.13+ için hazır tekerlek yoksa Python 3.11/3.12 önerilir.)"
+                        if sys.version_info >= (3, 13)
+                        else ""
+                    )
+                    log.warning(
+                        "ANPR: Otomatik paket kurulumu başarısız oldu (kod=%s): %s%s",
+                        res.returncode,
+                        detail,
+                        py_hint,
+                    )
+                    break
+        except (subprocess.SubprocessError, OSError) as exc:
+            ok = False
+            py_hint = (
+                " (Not: Python 3.13+ için hazır tekerlek yoksa Python 3.11/3.12 önerilir.)"
+                if sys.version_info >= (3, 13)
+                else ""
+            )
+            log.warning("ANPR: Otomatik paket kurulumu çalıştırılamadı: %s%s", exc, py_hint)
+        finally:
+            importlib.invalidate_caches()
+
+        if ok:
+            log.info("ANPR: AI/OCR bağımlılıkları başarıyla kuruldu; motorlar yeniden yükleniyor.")
+        return ok
+
     def load(self) -> None:
         with self._lock:
             if self._loaded or self._loading:
                 return
             self._loading = True
         try:
-            self._load_detector()
-            self._load_ocr()
+            can_auto = self._can_auto_install()
+            self._load_detector(quiet_missing=can_auto)
+            self._load_ocr(quiet_missing=can_auto)
+            if can_auto and (self._yolo_missing_pkg or self._ocr_missing_pkg):
+                self._auto_install_ai_deps()
+                if self._yolo is None:
+                    self._load_detector(quiet_missing=False)
+                if not self.ocr_available:
+                    self._load_ocr(quiet_missing=False)
         finally:
             self._loaded = True
             self._loading = False
@@ -305,7 +379,8 @@ class ANPREngine:
     def load_async(self) -> None:
         threading.Thread(target=self.load, name="anpr-loader", daemon=True).start()
 
-    def _load_detector(self) -> None:
+    def _load_detector(self, *, quiet_missing: bool = False) -> None:
+        self._yolo_missing_pkg = False
         path = Path(config.YOLO_MODEL_PATH)
         if not path.exists():
             log.warning("YOLO plaka modeli bulunamadı (%s); OpenCV kontur tespiti kullanılacak.", path)
@@ -328,15 +403,23 @@ class ANPREngine:
             self._yolo = YOLO(str(path))
             self._detector_kind = "YOLOv8"
             log.info("YOLOv8 plaka modeli yüklendi: %s", path)
+        except ModuleNotFoundError as exc:
+            self._yolo_missing_pkg = True
+            self._yolo = None
+            self._detector_kind = "OpenCV-Kontur"
+            if not quiet_missing:
+                log.warning("YOLOv8 yüklenemedi (%s); OpenCV kontur tespiti kullanılacak.", exc)
         except Exception as exc:  # noqa: BLE001
             log.warning("YOLOv8 yüklenemedi (%s); OpenCV kontur tespiti kullanılacak.", exc)
             self._yolo = None
             self._detector_kind = "OpenCV-Kontur"
 
-    def _load_ocr(self) -> None:
+    def _load_ocr(self, *, quiet_missing: bool = False) -> None:
+        self._ocr_missing_pkg = False
         kind = config.OCR_ENGINE
         if kind == "none" or cv2 is None:
             return
+        saw_missing_pkg = False
         order = [kind] + [k for k in ("fast_plate_ocr", "easyocr", "paddle") if k != kind]
         for engine in order:
             try:
@@ -389,10 +472,15 @@ class ANPREngine:
                         self._ocr = PaddleOCR(lang="en")
                     self._ocr_kind = "paddle"
                     return
+            except ModuleNotFoundError as exc:
+                saw_missing_pkg = True
+                if not quiet_missing:
+                    log.warning("OCR motoru '%s' yüklenemedi: %s", engine, exc)
             except Exception as exc:  # noqa: BLE001
                 log.warning("OCR motoru '%s' yüklenemedi: %s", engine, exc)
         self._ocr = None
         self._ocr_kind = "none"
+        self._ocr_missing_pkg = saw_missing_pkg
 
     # -------------------------- tespit --------------------------
     def detect_plates(self, frame) -> list[tuple[int, int, int, int, float]]:

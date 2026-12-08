@@ -116,6 +116,8 @@ YOLO_CONFIDENCE = float(_env("YOLO_CONFIDENCE", "0.35"))
 OCR_ENGINE = _env("OCR_ENGINE", "fast_plate_ocr").lower()
 OCR_USE_GPU = _env("OCR_USE_GPU", "0") == "1"
 OCR_MIN_CONFIDENCE = float(_env("OCR_MIN_CONFIDENCE", "0.40"))
+ANPR_AUTO_INSTALL = _env("ANPR_AUTO_INSTALL", "1").strip().lower() not in ("0", "false", "no", "off")
+REQUIREMENTS_AI_PATH = BASE_DIR / "requirements-ai.txt"
 # Aynı plakanın kaç kare üst üste okunduğunda olay üretileceği (oylama)
 PLATE_MIN_VOTES = int(_env("PLATE_MIN_VOTES", "2"))
 PLATE_VOTE_WINDOW = int(_env("PLATE_VOTE_WINDOW", "4"))

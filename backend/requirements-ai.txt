@@ -1,7 +1,7 @@
 # Plaka tanıma (ANPR) bağımlılıkları - isteğe bağlı, büyük indirmeler içerir (PyTorch).
 # Kurulu değilse sistem kamera önizleme + manuel/simülasyon modunda çalışır.
 ultralytics>=8.1
-fast-plate-ocr>=1.0
+fast-plate-ocr[onnx]>=1.0
 openvino>=2024.0
 easyocr>=1.7
 # PaddleOCR tercih edilirse (OCR_ENGINE=paddle) aşağıdakileri kurun:
