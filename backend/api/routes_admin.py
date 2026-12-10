@@ -21,6 +21,7 @@ from database import db
 from state import ctx
 
 router = APIRouter(prefix="/api/admin", tags=["admin"], dependencies=[Depends(require_admin)])
+INDEFINITE_END_DATE = date(2099, 12, 31)
 
 
 def _engine():
@@ -308,7 +309,8 @@ class SubscriberIn(BaseModel):
     owner_name: str = Field("", max_length=100)
     phone: str = Field("", max_length=20)
     start_date: date
-    end_date: date
+    end_date: Optional[date] = None
+    is_indefinite: bool = False
     is_active: bool = True
     max_concurrent_vehicles: int = Field(1, ge=1, le=20)
     sms_allowed: bool = True
@@ -319,8 +321,14 @@ class SubscriberIn(BaseModel):
 
     @model_validator(mode="after")
     def _check(self):
-        if self.end_date < self.start_date:
-            raise ValueError("Bitiş tarihi başlangıçtan önce olamaz")
+        if self.is_indefinite:
+            if self.end_date is None or self.end_date < self.start_date:
+                self.end_date = max(self.start_date, INDEFINITE_END_DATE)
+        else:
+            if self.end_date is None:
+                raise ValueError("Süreli abonelik için bitiş tarihi zorunludur")
+            if self.end_date < self.start_date:
+                raise ValueError("Bitiş tarihi başlangıçtan önce olamaz")
         plate = normalize_plate(self.plate_number)
         if plate is None:
             raise ValueError(f"Geçersiz Türk plaka formatı: {self.plate_number}")
@@ -383,9 +391,11 @@ def _sub_out(
 ) -> dict:
     d = _row(r)
     today = date.today()
+    is_indef = bool(d.get("is_indefinite", False))
+    d["is_indefinite"] = is_indef
     d["plate_display"] = format_plate(d["plate_number"])
-    d["is_valid_today"] = bool(d["is_active"]) and d["start_date"] <= today <= d["end_date"]
-    d["days_left"] = (d["end_date"] - today).days
+    d["is_valid_today"] = bool(d["is_active"]) and d["start_date"] <= today and (is_indef or today <= d["end_date"])
+    d["days_left"] = None if is_indef else (d["end_date"] - today).days
     d["max_concurrent_vehicles"] = int(d.get("max_concurrent_vehicles") or 1)
     d["sms_allowed"] = bool(d.get("sms_allowed", True))
     pref = (d.get("preferred_notify_channel") or "SMS").upper()
@@ -563,6 +573,9 @@ def extend_subscriber(sub_id: int, req: ExtendRequest):
         row = conn.execute(select(db.subscribers).where(db.subscribers.c.id == sub_id)).first()
         if row is None:
             raise HTTPException(404, "Abone bulunamadı")
+        is_indef = bool(getattr(row, "is_indefinite", False))
+        if is_indef and req.end_date is None:
+            raise HTTPException(400, "Süresiz abonelik için süre uzatma gerekmez.")
         base = max(row.end_date, date.today() - timedelta(days=1))
         if req.end_date:
             new_end = req.end_date
@@ -570,7 +583,10 @@ def extend_subscriber(sub_id: int, req: ExtendRequest):
             new_end = base + timedelta(days=req.days)
         else:
             new_end = _add_months(base, req.months or 1)
-        conn.execute(update(db.subscribers).where(db.subscribers.c.id == sub_id).values(end_date=new_end, is_active=True))
+        upd_vals = {"end_date": new_end, "is_active": True}
+        if req.end_date is not None:
+            upd_vals["is_indefinite"] = False
+        conn.execute(update(db.subscribers).where(db.subscribers.c.id == sub_id).values(**upd_vals))
         row = conn.execute(select(db.subscribers).where(db.subscribers.c.id == sub_id)).first()
         plates = _load_plates_by_sub(conn, [sub_id]).get(sub_id, [])
     return _sub_out(row, plates)

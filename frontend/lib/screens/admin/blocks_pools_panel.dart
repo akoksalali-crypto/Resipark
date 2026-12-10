@@ -1,15 +1,25 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/formatters.dart';
 import '../../core/theme.dart';
 import '../../state/parking_provider.dart';
+import '../../widgets/expandable_panel_modal.dart';
 import '../../widgets/plate_badge.dart';
 
 /// Site / Kurumsal B2B profilleri için bağımsız Blok → Daire / Şirket Havuzu yönetim paneli.
 class BlocksPoolsPanel extends StatefulWidget {
   final VoidCallback onClose;
-  const BlocksPoolsPanel({super.key, required this.onClose});
+  final bool isExpandedModal;
+  final int? initialSelectedBlockId;
+  const BlocksPoolsPanel({
+    super.key,
+    required this.onClose,
+    this.isExpandedModal = false,
+    this.initialSelectedBlockId,
+  });
 
   @override
   State<BlocksPoolsPanel> createState() => _BlocksPoolsPanelState();
@@ -24,13 +34,32 @@ class _BlocksPoolsPanelState extends State<BlocksPoolsPanel> {
   String? _error;
   ParkingProvider? _providerRef;
   int _lastRefreshSeq = 0;
+  double _leftPaneWidth = 270.0;
+  bool _draggingDivider = false;
+  bool _hoveringDivider = false;
 
   @override
   void initState() {
     super.initState();
+    _selectedBlockId = widget.initialSelectedBlockId;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _load();
     });
+  }
+
+  Future<void> _openExpandedModal() async {
+    await showExpandedPanelModal<void>(
+      context: context,
+      provider: context.read<ParkingProvider>(),
+      builder: (dlgCtx) => BlocksPoolsPanel(
+        isExpandedModal: true,
+        initialSelectedBlockId: _selectedBlockId,
+        onClose: () => Navigator.of(dlgCtx).pop(),
+      ),
+    );
+    if (mounted) {
+      await _load();
+    }
   }
 
   @override
@@ -190,6 +219,63 @@ class _BlocksPoolsPanelState extends State<BlocksPoolsPanel> {
     }
   }
 
+  Future<void> _toggleGroupActive(Map<String, dynamic> g) async {
+    final currentlyActive = g['is_active'] != false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(currentlyActive ? 'Şirket / Birim Askıya Alınsın mı?' : 'Şirket / Birim Aktifleştirilsin mi?'),
+        content: Text(
+          currentlyActive
+              ? '"${g['name']}" ve bağlı tüm plakalar (${toInt(g['member_count'])} araç) tek tıkla pasife alınacak.'
+              : '"${g['name']}" ve bağlı tüm plakalar (${toInt(g['member_count'])} araç) yeniden aktif edilecek.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('Vazgeç')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: currentlyActive ? AppColors.amber : AppColors.green,
+              foregroundColor: currentlyActive ? Colors.black : Colors.white,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(currentlyActive ? 'Askıya Al' : 'Aktifleştir'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted) {
+      try {
+        await context.read<ParkingProvider>().api.post(
+          '/api/groups/${g['id']}/toggle-active',
+          {'is_active': !currentlyActive},
+        );
+        await _load();
+      } catch (e) {
+        if (mounted) setState(() => _error = '$e');
+      }
+    }
+  }
+
+  Future<void> _openBulkGroupPlates(Map<String, dynamic> g) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => _BulkGroupPlatesDialog(group: g),
+    );
+    if (saved == true && mounted) {
+      await _load();
+    }
+  }
+
+  Future<void> _openGroupMembers(Map<String, dynamic> g) async {
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _GroupMembersDialog(group: g),
+    );
+    if (mounted) {
+      await _load();
+    }
+  }
+
   Widget _buildBlockTile({
     required String title,
     required IconData icon,
@@ -312,22 +398,29 @@ class _BlocksPoolsPanelState extends State<BlocksPoolsPanel> {
                 ElevatedButton.icon(
                   onPressed: () => _openBlockForm(),
                   style: ElevatedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                   ),
                   icon: const Icon(Icons.add, size: 16),
                   label: const Text('Yeni Blok', style: TextStyle(fontSize: 12)),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 4),
                 IconButton(
                   tooltip: 'Yenile',
                   visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.refresh, size: 18),
                   onPressed: _load,
                 ),
+                if (!widget.isExpandedModal)
+                  IconButton(
+                    tooltip: 'Geniş Görünüm',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.open_in_full, size: 18),
+                    onPressed: _openExpandedModal,
+                  ),
                 IconButton(
-                  tooltip: 'Kapat',
+                  tooltip: widget.isExpandedModal ? 'Tam Görünümden Çık' : 'Kapat',
                   visualDensity: VisualDensity.compact,
-                  icon: const Icon(Icons.close),
+                  icon: Icon(widget.isExpandedModal ? Icons.close_fullscreen : Icons.close, size: 19),
                   onPressed: widget.onClose,
                 ),
               ],
@@ -341,369 +434,585 @@ class _BlocksPoolsPanelState extends State<BlocksPoolsPanel> {
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
-                : Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // Sol Kolon: Bloklar / Yapılar
-                      SizedBox(
-                        width: 280,
-                        child: Container(
-                          decoration: BoxDecoration(
-                            border: Border(right: BorderSide(color: AppColors.border)),
+                : LayoutBuilder(
+                    builder: (context, constraints) {
+                      final maxW = constraints.maxWidth;
+                      final isCompact = maxW < 720;
+                      if (isCompact) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _buildCompactBlocksBar(unassignedCount),
+                            Expanded(
+                              child: _buildGroupsPane(
+                                selectedBlock: selectedBlock,
+                                filteredGroups: filteredGroups,
+                                paneWidth: maxW,
+                              ),
+                            ),
+                          ],
+                        );
+                      }
+
+                      final maxLeftW = math.max(220.0, math.min(440.0, maxW * 0.42));
+                      final leftW = _leftPaneWidth.clamp(200.0, maxLeftW);
+                      final rightW = math.max(260.0, maxW - leftW - 10.0);
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          SizedBox(
+                            width: leftW,
+                            child: _buildBlocksSidebar(unassignedCount),
                           ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Padding(
-                                padding: const EdgeInsets.fromLTRB(12, 10, 10, 6),
-                                child: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        'Bloklar (${_blocks.length})',
-                                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+                          Tooltip(
+                            message: 'Sürükleyerek genişliği ayarla',
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.resizeColumn,
+                              onEnter: (_) => setState(() => _hoveringDivider = true),
+                              onExit: (_) => setState(() => _hoveringDivider = false),
+                              child: GestureDetector(
+                                key: const Key('blocks_pools_split_divider'),
+                                behavior: HitTestBehavior.opaque,
+                                onHorizontalDragStart: (_) => setState(() => _draggingDivider = true),
+                                onHorizontalDragEnd: (_) => setState(() => _draggingDivider = false),
+                                onHorizontalDragCancel: () => setState(() => _draggingDivider = false),
+                                onHorizontalDragUpdate: (details) {
+                                  setState(() {
+                                    _leftPaneWidth = (_leftPaneWidth + details.delta.dx).clamp(200.0, maxLeftW);
+                                  });
+                                },
+                                child: SizedBox(
+                                  width: 10,
+                                  child: Stack(
+                                    alignment: Alignment.center,
+                                    children: [
+                                      Container(width: 1, color: AppColors.border),
+                                      AnimatedContainer(
+                                        duration: const Duration(milliseconds: 120),
+                                        width: (_draggingDivider || _hoveringDivider) ? 4 : 3,
+                                        height: 36,
+                                        decoration: BoxDecoration(
+                                          color: (_draggingDivider || _hoveringDivider)
+                                              ? AppColors.blue
+                                              : AppColors.border,
+                                          borderRadius: BorderRadius.circular(3),
+                                        ),
                                       ),
-                                    ),
-                                    TextButton.icon(
-                                      onPressed: () => _openBlockForm(),
-                                      icon: const Icon(Icons.add_business_outlined, size: 15),
-                                      label: const Text('Blok Ekle', style: TextStyle(fontSize: 11.5)),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
                               ),
-                              Expanded(
-                                child: ListView(
-                                  padding: const EdgeInsets.fromLTRB(10, 2, 10, 12),
-                                  children: [
-                                    _buildBlockTile(
-                                      title: 'Tümü (${_groups.length})',
-                                      icon: Icons.apps_outlined,
-                                      selected: _selectedBlockId == null,
-                                      subtitle: '${_blocks.length} blok • ${_groups.length} havuz',
-                                      onTap: () => setState(() => _selectedBlockId = null),
-                                    ),
-                                    const SizedBox(height: 8),
-                                    ..._blocks.map((b) {
-                                      final bid = toInt(b['id']);
-                                      final unitCount = toInt(b['unit_count']);
-                                      final actC = toInt(b['active_count']);
-                                      final totalQ = toInt(b['total_quota']);
-                                      final ratio = totalQ > 0 ? (actC / totalQ) : 0.0;
-                                      final barColor = ratio >= 1.0
-                                          ? AppColors.red
-                                          : (ratio >= 0.7 ? AppColors.amber : AppColors.green);
-                                      final isComm = (b['block_type'] ?? 'RESIDENCE') == 'COMMERCIAL';
-                                      return Padding(
-                                        padding: const EdgeInsets.only(bottom: 8),
-                                        child: _buildBlockTile(
-                                          title: '${b['name']}',
-                                          icon: isComm ? Icons.business_outlined : Icons.apartment_outlined,
-                                          selected: _selectedBlockId == bid,
-                                          subtitle: 'Daire: $unitCount  •  İçeride: $actC / $totalQ',
-                                          progress: ratio,
-                                          progressColor: barColor,
-                                          onTap: () => setState(() => _selectedBlockId = bid),
-                                          actions: [
-                                            IconButton(
-                                              tooltip: 'Toplu Daire Oluştur',
-                                              constraints: const BoxConstraints(),
-                                              padding: const EdgeInsets.all(4),
-                                              icon: Icon(Icons.playlist_add, size: 17, color: AppColors.green),
-                                              onPressed: () => _openBulkUnitsForm(b),
-                                            ),
-                                            IconButton(
-                                              tooltip: 'Bloğu Düzenle',
-                                              constraints: const BoxConstraints(),
-                                              padding: const EdgeInsets.all(4),
-                                              icon: Icon(Icons.edit_outlined, size: 16, color: AppColors.blue),
-                                              onPressed: () => _openBlockForm(b),
-                                            ),
-                                            IconButton(
-                                              tooltip: 'Bloğu Sil',
-                                              constraints: const BoxConstraints(),
-                                              padding: const EdgeInsets.all(4),
-                                              icon: Icon(Icons.delete_outline, size: 16, color: AppColors.red),
-                                              onPressed: () => _deleteBlock(b),
-                                            ),
-                                          ],
-                                        ),
-                                      );
-                                    }),
-                                    _buildBlockTile(
-                                      title: 'Bloksuz / Bağımsız ($unassignedCount)',
-                                      icon: Icons.domain_disabled_outlined,
-                                      selected: _selectedBlockId == 0,
-                                      subtitle: 'Doğrudan eklenen daire ve kurumsal filolar',
-                                      onTap: () => setState(() => _selectedBlockId = 0),
-                                    ),
-                                  ],
-                                ),
+                            ),
+                          ),
+                          Expanded(
+                            child: _buildGroupsPane(
+                              selectedBlock: selectedBlock,
+                              filteredGroups: filteredGroups,
+                              paneWidth: rightW,
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _buildBlockCards(int unassignedCount) {
+    return [
+      _buildBlockTile(
+        title: 'Tümü (${_groups.length})',
+        icon: Icons.apps_outlined,
+        selected: _selectedBlockId == null,
+        subtitle: '${_blocks.length} blok • ${_groups.length} havuz',
+        onTap: () => setState(() => _selectedBlockId = null),
+      ),
+      ..._blocks.map((b) {
+        final bid = toInt(b['id']);
+        final unitCount = toInt(b['unit_count']);
+        final actC = toInt(b['active_count']);
+        final totalQ = toInt(b['total_quota']);
+        final ratio = totalQ > 0 ? (actC / totalQ) : 0.0;
+        final barColor = ratio >= 1.0
+            ? AppColors.red
+            : (ratio >= 0.7 ? AppColors.amber : AppColors.green);
+        final isComm = (b['block_type'] ?? 'RESIDENCE') == 'COMMERCIAL';
+        return _buildBlockTile(
+          title: '${b['name']}',
+          icon: isComm ? Icons.business_outlined : Icons.apartment_outlined,
+          selected: _selectedBlockId == bid,
+          subtitle: 'Daire: $unitCount  •  İçeride: $actC / $totalQ',
+          progress: ratio,
+          progressColor: barColor,
+          onTap: () => setState(() => _selectedBlockId = bid),
+          actions: [
+            IconButton(
+              tooltip: 'Toplu Daire Oluştur',
+              constraints: const BoxConstraints(),
+              padding: const EdgeInsets.all(4),
+              icon: Icon(Icons.playlist_add, size: 17, color: AppColors.green),
+              onPressed: () => _openBulkUnitsForm(b),
+            ),
+            IconButton(
+              tooltip: 'Bloğu Düzenle',
+              constraints: const BoxConstraints(),
+              padding: const EdgeInsets.all(4),
+              icon: Icon(Icons.edit_outlined, size: 16, color: AppColors.blue),
+              onPressed: () => _openBlockForm(b),
+            ),
+            IconButton(
+              tooltip: 'Bloğu Sil',
+              constraints: const BoxConstraints(),
+              padding: const EdgeInsets.all(4),
+              icon: Icon(Icons.delete_outline, size: 16, color: AppColors.red),
+              onPressed: () => _deleteBlock(b),
+            ),
+          ],
+        );
+      }),
+      _buildBlockTile(
+        title: 'Bloksuz / Bağımsız ($unassignedCount)',
+        icon: Icons.domain_disabled_outlined,
+        selected: _selectedBlockId == 0,
+        subtitle: 'Doğrudan eklenen daire ve kurumsal filolar',
+        onTap: () => setState(() => _selectedBlockId = 0),
+      ),
+    ];
+  }
+
+  Widget _buildBlocksHeaderRow() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 10, 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              'Bloklar (${_blocks.length})',
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          TextButton.icon(
+            onPressed: () => _openBlockForm(),
+            icon: const Icon(Icons.add_business_outlined, size: 15),
+            label: const Text('Blok Ekle', style: TextStyle(fontSize: 11.5)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBlocksSidebar(int unassignedCount) {
+    final cards = _buildBlockCards(unassignedCount);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildBlocksHeaderRow(),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.fromLTRB(10, 2, 10, 12),
+            itemCount: cards.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 8),
+            itemBuilder: (_, i) => cards[i],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildCompactBlocksBar(int unassignedCount) {
+    final cards = _buildBlockCards(unassignedCount);
+    return Container(
+      decoration: BoxDecoration(
+        color: AppColors.bg.withValues(alpha: 0.45),
+        border: Border(bottom: BorderSide(color: AppColors.border)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _buildBlocksHeaderRow(),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < cards.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minWidth: 170, maxWidth: 225),
+                      child: cards[i],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGroupsPane({
+    required Map<String, dynamic>? selectedBlock,
+    required List<Map<String, dynamic>> filteredGroups,
+    required double paneWidth,
+  }) {
+    final useTwoColumns = paneWidth >= 780;
+    final searchMaxW = math.min(240.0, math.max(150.0, paneWidth - 24));
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                selectedBlock != null
+                    ? '${selectedBlock['name']} — Birimler (${filteredGroups.length})'
+                    : (_selectedBlockId == 0
+                        ? 'Bloksuz / Bağımsız Havuzlar (${filteredGroups.length})'
+                        : 'Tüm Daire & Şirket Havuzları (${filteredGroups.length})'),
+                style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                overflow: TextOverflow.ellipsis,
+              ),
+              if (selectedBlock != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    'Varsayılan Kota: ${toInt(selectedBlock['default_quota'])} araç • Toplam İçeride: ${toInt(selectedBlock['active_count'])} / ${toInt(selectedBlock['total_quota'])}',
+                    style: TextStyle(fontSize: 11, color: AppColors.textSecondary),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  ConstrainedBox(
+                    constraints: BoxConstraints(minWidth: 150, maxWidth: searchMaxW),
+                    child: TextField(
+                      controller: _groupSearchCtrl,
+                      onChanged: (_) => setState(() {}),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: 'Daire / Firma ara...',
+                        prefixIcon: const Icon(Icons.search, size: 16),
+                        suffixIcon: _groupSearchCtrl.text.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.clear, size: 15),
+                                onPressed: () {
+                                  _groupSearchCtrl.clear();
+                                  setState(() {});
+                                },
+                              )
+                            : null,
+                      ),
+                    ),
+                  ),
+                  if (selectedBlock != null)
+                    OutlinedButton.icon(
+                      onPressed: () => _openBulkUnitsForm(selectedBlock),
+                      icon: const Icon(Icons.playlist_add, size: 16),
+                      label: const Text('Toplu Daire', style: TextStyle(fontSize: 12)),
+                    ),
+                  ElevatedButton.icon(
+                    onPressed: () => _openGroupForm(),
+                    icon: const Icon(Icons.add, size: 16),
+                    label: const Text('Yeni Daire / Şirket', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: filteredGroups.isEmpty
+              ? Center(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          selectedBlock != null
+                              ? '"${selectedBlock['name']}" içinde henüz daire kaydı yok.\n"Toplu Daire" ile 1..20 arası tek tıkla oluşturabilir veya tekli ekleyebilirsiniz.'
+                              : 'Eşleşen daire veya şirket havuz grubu bulunamadı.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: AppColors.textSecondary),
+                        ),
+                        if (selectedBlock != null) ...[
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            alignment: WrapAlignment.center,
+                            children: [
+                              ElevatedButton.icon(
+                                onPressed: () => _openBulkUnitsForm(selectedBlock),
+                                icon: const Icon(Icons.playlist_add, size: 16),
+                                label: const Text('Toplu Daire Oluştur'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () => _openGroupForm(null, toInt(selectedBlock['id'])),
+                                icon: const Icon(Icons.add, size: 16),
+                                label: const Text('Tekli Daire Ekle'),
                               ),
                             ],
                           ),
-                        ),
-                      ),
-                      // Sağ Kolon: Seçili Bloğun Daire / Şirket Havuzları
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                        ],
+                      ],
+                    ),
+                  ),
+                )
+              : useTwoColumns
+                  ? ListView.separated(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: (filteredGroups.length + 1) ~/ 2,
+                      separatorBuilder: (_, _) => const SizedBox(height: 10),
+                      itemBuilder: (_, rowIdx) {
+                        final firstIdx = rowIdx * 2;
+                        final secondIdx = firstIdx + 1;
+                        return Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    flex: 2,
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          selectedBlock != null
-                                              ? '${selectedBlock['name']} — Birimler (${filteredGroups.length})'
-                                              : (_selectedBlockId == 0
-                                                  ? 'Bloksuz / Bağımsız Havuzlar (${filteredGroups.length})'
-                                                  : 'Tüm Daire & Şirket Havuzları (${filteredGroups.length})'),
-                                          style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
-                                          overflow: TextOverflow.ellipsis,
-                                        ),
-                                        if (selectedBlock != null)
-                                          Text(
-                                            'Varsayılan Kota: ${toInt(selectedBlock['default_quota'])} araç • Toplam İçeride: ${toInt(selectedBlock['active_count'])} / ${toInt(selectedBlock['total_quota'])}',
-                                            style: TextStyle(fontSize: 11, color: AppColors.textSecondary),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  SizedBox(
-                                    width: 200,
-                                    child: TextField(
-                                      controller: _groupSearchCtrl,
-                                      onChanged: (_) => setState(() {}),
-                                      decoration: InputDecoration(
-                                        isDense: true,
-                                        hintText: 'Daire / Firma ara...',
-                                        prefixIcon: const Icon(Icons.search, size: 16),
-                                        suffixIcon: _groupSearchCtrl.text.isNotEmpty
-                                            ? IconButton(
-                                                icon: const Icon(Icons.clear, size: 15),
-                                                onPressed: () {
-                                                  _groupSearchCtrl.clear();
-                                                  setState(() {});
-                                                },
-                                              )
-                                            : null,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  if (selectedBlock != null) ...[
-                                    OutlinedButton.icon(
-                                      onPressed: () => _openBulkUnitsForm(selectedBlock),
-                                      icon: const Icon(Icons.playlist_add, size: 16),
-                                      label: const Text('Toplu Daire', style: TextStyle(fontSize: 12)),
-                                    ),
-                                    const SizedBox(width: 6),
-                                  ],
-                                  ElevatedButton.icon(
-                                    onPressed: () => _openGroupForm(),
-                                    icon: const Icon(Icons.add, size: 16),
-                                    label: const Text('Yeni Daire / Şirket', style: TextStyle(fontSize: 12)),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const Divider(height: 1),
+                            Expanded(child: _buildGroupCard(filteredGroups[firstIdx])),
+                            const SizedBox(width: 10),
                             Expanded(
-                              child: filteredGroups.isEmpty
-                                  ? Center(
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            selectedBlock != null
-                                                ? '"${selectedBlock['name']}" içinde henüz daire kaydı yok.\n"Toplu Daire" ile 1..20 arası tek tıkla oluşturabilir veya tekli ekleyebilirsiniz.'
-                                                : 'Eşleşen daire veya şirket havuz grubu bulunamadı.',
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(color: AppColors.textSecondary),
-                                          ),
-                                          if (selectedBlock != null) ...[
-                                            const SizedBox(height: 12),
-                                            Wrap(
-                                              spacing: 8,
-                                              children: [
-                                                ElevatedButton.icon(
-                                                  onPressed: () => _openBulkUnitsForm(selectedBlock),
-                                                  icon: const Icon(Icons.playlist_add, size: 16),
-                                                  label: const Text('Toplu Daire Oluştur'),
-                                                ),
-                                                OutlinedButton.icon(
-                                                  onPressed: () => _openGroupForm(null, toInt(selectedBlock['id'])),
-                                                  icon: const Icon(Icons.add, size: 16),
-                                                  label: const Text('Tekli Daire Ekle'),
-                                                ),
-                                              ],
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                    )
-                                  : ListView.separated(
-                                      padding: const EdgeInsets.all(12),
-                                      itemCount: filteredGroups.length,
-                                      separatorBuilder: (_, _) => const SizedBox(height: 10),
-                                      itemBuilder: (_, i) {
-                                        final g = filteredGroups[i];
-                                        final isRes = (g['group_type'] ?? 'CORPORATE') == 'RESIDENCE_UNIT';
-                                        final maxC = toInt(g['max_concurrent_vehicles']) <= 0
-                                            ? 1
-                                            : toInt(g['max_concurrent_vehicles']);
-                                        final actC = toInt(g['active_count']);
-                                        final full = actC >= maxC;
-                                        final occColor =
-                                            full ? AppColors.red : (actC > 0 ? AppColors.amber : AppColors.green);
-                                        final policy = (g['overflow_policy'] ?? 'HOURLY_TARIFF') == 'BLOCK_ENTRY'
-                                            ? 'Kota Dolunca Bariyeri Açma'
-                                            : 'Kota Dolunca Geçişe İzin Ver';
-                                        final activePlates =
-                                            (g['active_plates'] as List? ?? []).whereType<Map>().toList();
-                                        final blockName = (g['block_name'] ?? '').toString();
-
-                                        return Container(
-                                          padding: const EdgeInsets.all(12),
-                                          decoration: BoxDecoration(
-                                            color: AppColors.surfaceAlt,
-                                            borderRadius: BorderRadius.circular(10),
-                                            border: Border.all(color: AppColors.border),
-                                          ),
-                                          child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                            children: [
-                                              Row(
-                                                children: [
-                                                  Container(
-                                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                                                    decoration: BoxDecoration(
-                                                      color: (isRes ? AppColors.green : AppColors.blue)
-                                                          .withValues(alpha: 0.16),
-                                                      borderRadius: BorderRadius.circular(6),
-                                                      border: Border.all(
-                                                        color: (isRes ? AppColors.green : AppColors.blue)
-                                                            .withValues(alpha: 0.5),
-                                                      ),
-                                                    ),
-                                                    child: Text(
-                                                      isRes ? 'DAİRE / KONUT' : 'KURUMSAL FİLO',
-                                                      style: TextStyle(
-                                                        color: isRes ? AppColors.green : AppColors.blue,
-                                                        fontSize: 10.5,
-                                                        fontWeight: FontWeight.w800,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  if (blockName.isNotEmpty) ...[
-                                                    const SizedBox(width: 6),
-                                                    Container(
-                                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                                      decoration: BoxDecoration(
-                                                        color: AppColors.blue.withValues(alpha: 0.10),
-                                                        borderRadius: BorderRadius.circular(5),
-                                                        border: Border.all(
-                                                          color: AppColors.blue.withValues(alpha: 0.35),
-                                                        ),
-                                                      ),
-                                                      child: Text(
-                                                        blockName,
-                                                        style: TextStyle(
-                                                          color: AppColors.blue,
-                                                          fontSize: 10.5,
-                                                          fontWeight: FontWeight.w700,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ],
-                                                  const SizedBox(width: 8),
-                                                  Expanded(
-                                                    child: Text(
-                                                      '${g['name']}',
-                                                      style: const TextStyle(
-                                                        fontSize: 14,
-                                                        fontWeight: FontWeight.w800,
-                                                      ),
-                                                      overflow: TextOverflow.ellipsis,
-                                                    ),
-                                                  ),
-                                                  Container(
-                                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                                    decoration: BoxDecoration(
-                                                      color: occColor.withValues(alpha: 0.14),
-                                                      borderRadius: BorderRadius.circular(8),
-                                                      border: Border.all(color: occColor.withValues(alpha: 0.6)),
-                                                    ),
-                                                    child: Text(
-                                                      'İçeride: $actC / $maxC',
-                                                      style: TextStyle(
-                                                        color: occColor,
-                                                        fontSize: 11.5,
-                                                        fontWeight: FontWeight.w800,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 6),
-                                                  IconButton(
-                                                    tooltip: 'Grubu Düzenle',
-                                                    icon: Icon(Icons.edit_outlined, size: 17, color: AppColors.blue),
-                                                    onPressed: () => _openGroupForm(g),
-                                                  ),
-                                                  IconButton(
-                                                    tooltip: 'Grubu Sil',
-                                                    icon: Icon(Icons.delete_outline, size: 17, color: AppColors.red),
-                                                    onPressed: () => _deleteGroup(g),
-                                                  ),
-                                                ],
-                                              ),
-                                              const SizedBox(height: 6),
-                                              Text(
-                                                'Üye Sayısı: ${toInt(g['member_count'])}  •  Taşma Kuralı: $policy'
-                                                '${(g['contact_name'] ?? '').toString().isNotEmpty ? '  •  Yetkili: ${g['contact_name']}' : ''}',
-                                                style: TextStyle(color: AppColors.textSecondary, fontSize: 11.5),
-                                              ),
-                                              const SizedBox(height: 8),
-                                              Wrap(
-                                                spacing: 6,
-                                                runSpacing: 6,
-                                                crossAxisAlignment: WrapCrossAlignment.center,
-                                                children: [
-                                                  Text(
-                                                    'Şu An İçeride:',
-                                                    style: TextStyle(
-                                                      fontSize: 11.5,
-                                                      fontWeight: FontWeight.w700,
-                                                      color: AppColors.textSecondary,
-                                                    ),
-                                                  ),
-                                                  if (activePlates.isEmpty)
-                                                    Text(
-                                                      'İçeride aktif grup aracı yok',
-                                                      style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
-                                                    )
-                                                  else
-                                                    ...activePlates
-                                                        .map((ap) => PlateBadge(plate: '${ap['plate_number'] ?? ''}')),
-                                                ],
-                                              ),
-                                            ],
-                                          ),
-                                        );
-                                      },
-                                    ),
+                              child: secondIdx < filteredGroups.length
+                                  ? _buildGroupCard(filteredGroups[secondIdx])
+                                  : const SizedBox.shrink(),
                             ),
                           ],
+                        );
+                      },
+                    )
+                  : ListView.separated(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: filteredGroups.length,
+                      separatorBuilder: (_, _) => const SizedBox(height: 10),
+                      itemBuilder: (_, i) => _buildGroupCard(filteredGroups[i]),
+                    ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildGroupCard(Map<String, dynamic> g) {
+    final isRes = (g['group_type'] ?? 'CORPORATE') == 'RESIDENCE_UNIT';
+    final grpActive = g['is_active'] != false;
+    final maxC = toInt(g['max_concurrent_vehicles']) <= 0 ? 1 : toInt(g['max_concurrent_vehicles']);
+    final actC = toInt(g['active_count']);
+    final full = actC >= maxC;
+    final occColor = full ? AppColors.red : (actC > 0 ? AppColors.amber : AppColors.green);
+    final policy = (g['overflow_policy'] ?? 'HOURLY_TARIFF') == 'BLOCK_ENTRY'
+        ? 'Kota Dolunca Bariyeri Açma'
+        : 'Kota Dolunca Geçişe İzin Ver';
+    final activePlates = (g['active_plates'] as List? ?? []).whereType<Map>().toList();
+    final blockName = (g['block_name'] ?? '').toString();
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceAlt,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: (isRes ? AppColors.green : AppColors.blue).withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: (isRes ? AppColors.green : AppColors.blue).withValues(alpha: 0.5),
                         ),
                       ),
-                    ],
+                      child: Text(
+                        isRes ? 'DAİRE / KONUT' : 'KURUMSAL FİLO',
+                        style: TextStyle(
+                          color: isRes ? AppColors.green : AppColors.blue,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    if (!grpActive)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: AppColors.red.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(color: AppColors.red.withValues(alpha: 0.55)),
+                        ),
+                        child: Text(
+                          'ASKIYA ALINDI',
+                          style: TextStyle(
+                            color: AppColors.red,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    if (blockName.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: AppColors.blue.withValues(alpha: 0.10),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                            color: AppColors.blue.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Text(
+                          blockName,
+                          style: TextStyle(
+                            color: AppColors.blue,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    Text(
+                      '${g['name']}',
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: occColor.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: occColor.withValues(alpha: 0.6)),
+                    ),
+                    child: Text(
+                      'İçeride: $actC / $maxC',
+                      style: TextStyle(
+                        color: occColor,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
                   ),
+                  const SizedBox(width: 2),
+                  IconButton(
+                    tooltip: 'Grubu Düzenle',
+                    constraints: const BoxConstraints(),
+                    padding: const EdgeInsets.all(4),
+                    icon: Icon(Icons.edit_outlined, size: 17, color: AppColors.blue),
+                    onPressed: () => _openGroupForm(g),
+                  ),
+                  IconButton(
+                    tooltip: 'Grubu Sil',
+                    constraints: const BoxConstraints(),
+                    padding: const EdgeInsets.all(4),
+                    icon: Icon(Icons.delete_outline, size: 17, color: AppColors.red),
+                    onPressed: () => _deleteGroup(g),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Üye Sayısı: ${toInt(g['member_count'])}  •  Taşma Kuralı: $policy'
+            '${(g['contact_name'] ?? '').toString().isNotEmpty ? '  •  Yetkili: ${g['contact_name']}' : ''}',
+            style: TextStyle(color: AppColors.textSecondary, fontSize: 11.5),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                'Şu An İçeride:',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              if (activePlates.isEmpty)
+                Text(
+                  'İçeride aktif grup aracı yok',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                )
+              else
+                ...activePlates.map((ap) => PlateBadge(plate: '${ap['plate_number'] ?? ''}')),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              OutlinedButton.icon(
+                onPressed: () => _openGroupMembers(g),
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                ),
+                icon: Icon(Icons.directions_car_outlined, size: 15, color: AppColors.blue),
+                label: Text('Plakalar (${toInt(g['member_count'])})', style: const TextStyle(fontSize: 11.5)),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _openBulkGroupPlates(g),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppColors.green,
+                  side: BorderSide(color: AppColors.green.withValues(alpha: 0.6)),
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                ),
+                icon: Icon(Icons.playlist_add, size: 15, color: AppColors.green),
+                label: const Text('+ Plaka Ekle', style: TextStyle(fontSize: 11.5)),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _toggleGroupActive(g),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: grpActive ? AppColors.amber : AppColors.green,
+                  side: BorderSide(color: (grpActive ? AppColors.amber : AppColors.green).withValues(alpha: 0.6)),
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                ),
+                icon: Icon(
+                  grpActive ? Icons.pause_circle_outline : Icons.play_circle_outline,
+                  size: 15,
+                  color: grpActive ? AppColors.amber : AppColors.green,
+                ),
+                label: Text(
+                  grpActive ? 'Askıya Al' : 'Aktifleştir',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -1346,6 +1655,383 @@ class _BulkUnitsDialogState extends State<_BulkUnitsDialog> {
           onPressed: (_saving || count <= 0 || count > 500) ? null : _submit,
           icon: const Icon(Icons.playlist_add_check, size: 17),
           label: Text(_saving ? 'Oluşturuluyor...' : '$count Adet Oluştur'),
+        ),
+      ],
+    );
+  }
+}
+
+class _BulkGroupPlatesDialog extends StatefulWidget {
+  final Map<String, dynamic> group;
+  const _BulkGroupPlatesDialog({required this.group});
+
+  @override
+  State<_BulkGroupPlatesDialog> createState() => _BulkGroupPlatesDialogState();
+}
+
+class _BulkGroupPlatesDialogState extends State<_BulkGroupPlatesDialog> {
+  final TextEditingController _platesCtrl = TextEditingController();
+  late final TextEditingController _ownerCtrl;
+  late final TextEditingController _phoneCtrl;
+  bool _isIndefinite = true;
+  DateTime _endDate = DateTime.now().add(const Duration(days: 30));
+  bool _saving = false;
+  String? _err;
+  String? _resultMsg;
+
+  @override
+  void initState() {
+    super.initState();
+    _ownerCtrl = TextEditingController(text: '${widget.group['name'] ?? ''}');
+    _phoneCtrl = TextEditingController(text: '${widget.group['contact_phone'] ?? ''}');
+  }
+
+  @override
+  void dispose() {
+    _platesCtrl.dispose();
+    _ownerCtrl.dispose();
+    _phoneCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_platesCtrl.text.trim().isEmpty) {
+      setState(() => _err = 'En az bir plaka girmelisiniz.');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _err = null;
+      _resultMsg = null;
+    });
+    try {
+      final api = context.read<ParkingProvider>().api;
+      final res = await api.post('/api/groups/${widget.group['id']}/bulk-plates', {
+        'plates_text': _platesCtrl.text,
+        'owner_name': _ownerCtrl.text.trim(),
+        'phone': _phoneCtrl.text.trim(),
+        'is_indefinite': _isIndefinite,
+        if (!_isIndefinite) 'end_date': isoDate(_endDate),
+      });
+      if (!mounted) return;
+      final created = res is Map ? toInt(res['created']) : 0;
+      final skipped = res is Map ? toInt(res['skipped']) : 0;
+      final invalid = res is Map && res['invalid'] is List ? (res['invalid'] as List).length : 0;
+      final conflicts = res is Map && res['conflicts'] is List ? (res['conflicts'] as List).length : 0;
+      if (invalid == 0 && conflicts == 0) {
+        Navigator.of(context).pop(true);
+        return;
+      }
+      setState(() {
+        _saving = false;
+        _resultMsg = 'Eklenen: $created • Aynı grupta atlanan: $skipped • Geçersiz: $invalid • Başka abonede çakışan: $conflicts';
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _err = '$e';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text('"${widget.group['name']}" — Plaka Ekle'),
+      content: SizedBox(
+        width: 460,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: _platesCtrl,
+                maxLines: 5,
+                textCapitalization: TextCapitalization.characters,
+                decoration: const InputDecoration(
+                  labelText: 'Plakalar (Satır satır veya virgülle ayırın)',
+                  hintText: '34ABC101\n34ABC102\n34XYZ99',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _ownerCtrl,
+                      decoration: const InputDecoration(labelText: 'Firma / Sürücü Etiketi', isDense: true),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: _phoneCtrl,
+                      decoration: const InputDecoration(labelText: 'Telefon (Opsiyonel)', isDense: true),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              SwitchListTile(
+                value: _isIndefinite,
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Süresiz (Pasif edilene kadar geçerli)', style: TextStyle(fontSize: 13)),
+                subtitle: Text(
+                  'Aylık bitiş takibi olmadan pasif edilene dek bariyeri açar',
+                  style: TextStyle(fontSize: 11, color: AppColors.textSecondary),
+                ),
+                onChanged: (v) => setState(() => _isIndefinite = v),
+              ),
+              if (!_isIndefinite)
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.event, size: 15),
+                  label: Text('Bitiş Tarihi: ${fmtDate(_endDate)}'),
+                  onPressed: () async {
+                    final picked = await showDatePicker(
+                      context: context,
+                      initialDate: _endDate,
+                      firstDate: DateTime.now(),
+                      lastDate: DateTime(2050),
+                    );
+                    if (picked != null) setState(() => _endDate = picked);
+                  },
+                ),
+              if (_resultMsg != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(_resultMsg!, style: TextStyle(color: AppColors.amber, fontSize: 12)),
+                ),
+              if (_err != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(_err!, style: TextStyle(color: AppColors.red, fontSize: 12)),
+                ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.of(context).pop(_resultMsg != null),
+          child: Text(_resultMsg != null ? 'Kapat' : 'İptal'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _saving ? null : _submit,
+          icon: const Icon(Icons.playlist_add_check, size: 17),
+          label: Text(_saving ? 'Kaydediliyor...' : 'Plakaları Kaydet'),
+        ),
+      ],
+    );
+  }
+}
+
+class _GroupMembersDialog extends StatefulWidget {
+  final Map<String, dynamic> group;
+  const _GroupMembersDialog({required this.group});
+
+  @override
+  State<_GroupMembersDialog> createState() => _GroupMembersDialogState();
+}
+
+class _GroupMembersDialogState extends State<_GroupMembersDialog> {
+  late List<Map<String, dynamic>> _members;
+  bool _busy = false;
+  String? _err;
+
+  @override
+  void initState() {
+    super.initState();
+    _members = (widget.group['members'] as List? ?? []).whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList();
+  }
+
+  Future<void> _reload() async {
+    setState(() {
+      _busy = true;
+      _err = null;
+    });
+    try {
+      final api = context.read<ParkingProvider>().api;
+      final res = await api.get('/api/groups');
+      if (!mounted) return;
+      final gid = toInt(widget.group['id']);
+      final list = (res as List? ?? []).whereType<Map>().toList();
+      final match = list.where((g) => toInt(g['id']) == gid).firstOrNull;
+      setState(() {
+        _members = (match?['members'] as List? ?? [])
+            .whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList();
+        _busy = false;
+      });
+    } catch (e) {
+      if (mounted) setState(() { _err = '$e'; _busy = false; });
+    }
+  }
+
+  Future<void> _toggleMember(int subId) async {
+    try {
+      await context.read<ParkingProvider>().api.post('/api/admin/subscribers/$subId/toggle', {});
+      await _reload();
+    } catch (e) {
+      if (mounted) setState(() => _err = '$e');
+    }
+  }
+
+  Future<void> _deleteMember(Map<String, dynamic> m) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Plakayı Kaldır'),
+        content: Text('${m['plate_display'] ?? m['plate_number']} kaydını silmek istiyor musunuz?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: const Text('İptal')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.red, foregroundColor: Colors.white),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Sil'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted) {
+      try {
+        await context.read<ParkingProvider>().api.delete('/api/admin/subscribers/${m['id']}');
+        await _reload();
+      } catch (e) {
+        if (mounted) setState(() => _err = '$e');
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Row(
+        children: [
+          Expanded(
+            child: Text(
+              '"${widget.group['name']}" — Plakalar (${_members.length})',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          ElevatedButton.icon(
+            onPressed: _busy
+                ? null
+                : () async {
+                    final saved = await showDialog<bool>(
+                      context: context,
+                      builder: (_) => _BulkGroupPlatesDialog(group: widget.group),
+                    );
+                    if (saved == true && mounted) {
+                      await _reload();
+                    }
+                  },
+            icon: const Icon(Icons.add, size: 16),
+            label: const Text('+ Plaka Ekle', style: TextStyle(fontSize: 12)),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 560,
+        height: 400,
+        child: _busy
+            ? const Center(child: CircularProgressIndicator())
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_err != null)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(_err!, style: TextStyle(color: AppColors.red, fontSize: 12)),
+                    ),
+                  Expanded(
+                    child: _members.isEmpty
+                        ? Center(
+                            child: Text(
+                              'Bu grupta kayıtlı plaka yok. "+ Plaka Ekle" ile süresiz filo araçları ekleyebilirsiniz.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: AppColors.textSecondary),
+                            ),
+                          )
+                        : ListView.separated(
+                            itemCount: _members.length,
+                            separatorBuilder: (_, _) => const SizedBox(height: 8),
+                            itemBuilder: (_, i) {
+                              final m = _members[i];
+                              final active = m['is_active'] != false;
+                              final isIndef = m['is_indefinite'] == true;
+                              final daysLeft = toInt(m['days_left']);
+                              final badgeText = !active
+                                  ? 'Pasif'
+                                  : (isIndef ? 'Süresiz • Aktif' : 'Aktif ($daysLeft gün)');
+                              final badgeColor = !active
+                                  ? AppColors.red
+                                  : (isIndef ? AppColors.green : AppColors.blue);
+                              return Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                decoration: BoxDecoration(
+                                  color: AppColors.surfaceAlt,
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(color: AppColors.border),
+                                ),
+                                child: Row(
+                                  children: [
+                                    PlateBadge(plate: '${m['plate_number'] ?? ''}'),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        '${(m['owner_name'] ?? '').toString().isNotEmpty ? m['owner_name'] : '-'}',
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                                      ),
+                                    ),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: badgeColor.withValues(alpha: 0.14),
+                                        borderRadius: BorderRadius.circular(6),
+                                        border: Border.all(color: badgeColor.withValues(alpha: 0.5)),
+                                      ),
+                                      child: Text(
+                                        badgeText,
+                                        style: TextStyle(
+                                          color: badgeColor,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: active ? 'Pasife Al' : 'Aktif Et',
+                                      icon: Icon(
+                                        active ? Icons.pause_circle_outline : Icons.play_circle_outline,
+                                        size: 18,
+                                        color: AppColors.amber,
+                                      ),
+                                      onPressed: () => _toggleMember(toInt(m['id'])),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'Sil',
+                                      icon: Icon(Icons.delete_outline, size: 18, color: AppColors.red),
+                                      onPressed: () => _deleteMember(m),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Kapat'),
         ),
       ],
     );

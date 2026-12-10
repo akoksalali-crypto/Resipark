@@ -117,6 +117,7 @@ def build_contract_data(sub_id: int, *, base_url: str = "") -> dict[str, Any]:
     fee_val = getattr(sub, "contract_fee", None)
     tax_val = getattr(sub, "tax_id", None)
 
+    is_indef = bool(getattr(sub, "is_indefinite", False))
     return {
         "receipt_no": receipt_no,
         "contract_no": receipt_no,
@@ -132,7 +133,8 @@ def build_contract_data(sub_id: int, *, base_url: str = "") -> dict[str, Any]:
         "plate_display": format_plate(sub.plate_number),
         "substitute_plates": substitutes,
         "start_date": sub.start_date.isoformat(),
-        "end_date": sub.end_date.isoformat(),
+        "end_date": "Süresiz (Pasif edilene kadar)" if is_indef else sub.end_date.isoformat(),
+        "is_indefinite": is_indef,
         "max_concurrent_vehicles": int(sub.max_concurrent_vehicles or 1),
         "preferred_notify_channel": (sub.preferred_notify_channel or "SMS").upper(),
         "is_active": bool(sub.is_active),

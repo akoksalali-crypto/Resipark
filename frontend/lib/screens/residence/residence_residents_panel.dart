@@ -899,6 +899,7 @@ class _ResidencePlateFormDialogState extends State<_ResidencePlateFormDialog> {
         'phone': _phoneCtrl.text.trim(),
         'start_date': existing?['start_date']?.toString() ?? isoDate(DateTime.now()),
         'end_date': existing?['end_date']?.toString() ?? '2099-12-31',
+        'is_indefinite': existing != null ? (existing['is_indefinite'] == true) : true,
         'is_active': _isActive,
         'max_concurrent_vehicles': 1,
         'sms_allowed': _smsAllowed,

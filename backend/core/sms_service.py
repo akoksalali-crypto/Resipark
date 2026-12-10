@@ -79,7 +79,11 @@ def preview_targets(target_group: str) -> list[dict[str, Any]]:
         )
         if group == "EXPIRING_SOON":
             sub_stmt = sub_stmt.where(
-                and_(db.subscribers.c.end_date >= today, db.subscribers.c.end_date <= today + timedelta(days=7))
+                and_(
+                    db.subscribers.c.is_indefinite.is_(False),
+                    db.subscribers.c.end_date >= today,
+                    db.subscribers.c.end_date <= today + timedelta(days=7),
+                )
             )
         subs = conn.execute(sub_stmt.order_by(db.subscribers.c.id.desc())).all()
 
@@ -91,7 +95,11 @@ def preview_targets(target_group: str) -> list[dict[str, Any]]:
             ).all()
             active_sub_ids = {int(r.subscriber_id) for r in active_rows if r.subscriber_id is not None}
             active_plates = {r.plate_number for r in active_rows}
-            valid_subs = [s for s in subs if s.start_date <= today <= s.end_date]
+            valid_subs = [
+                s
+                for s in subs
+                if s.start_date <= today and (bool(getattr(s, "is_indefinite", False)) or today <= s.end_date)
+            ]
             sub_ids = {int(s.id) for s in valid_subs}
             sec_plates: dict[int, set[str]] = {}
             if sub_ids:
@@ -124,7 +132,11 @@ def preview_targets(target_group: str) -> list[dict[str, Any]]:
                     "owner_name": s.owner_name,
                     "phone": phone,
                     "plate_number": s.plate_number,
-                    "end_date": s.end_date.isoformat() if s.end_date else "",
+                    "end_date": (
+                        "Süresiz"
+                        if bool(getattr(s, "is_indefinite", False))
+                        else (s.end_date.isoformat() if s.end_date else "")
+                    ),
                     "preferred_notify_channel": (getattr(s, "preferred_notify_channel", None) or "SMS").upper(),
                 }
             )

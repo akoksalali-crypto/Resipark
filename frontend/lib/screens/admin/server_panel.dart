@@ -9,7 +9,6 @@ import '../../core/backend_launcher.dart';
 import '../../core/formatters.dart';
 import '../../core/theme.dart';
 import '../../state/parking_provider.dart';
-import '../../widgets/qr_code_dialog.dart';
 
 /// Sunucu yönetimi, canlı gömülü siyah konsol ve `.env` / bağlantı ayarları paneli.
 class ServerPanel extends StatefulWidget {
@@ -195,7 +194,7 @@ class _ServerPanelState extends State<ServerPanel> with SingleTickerProviderStat
     final db = '${env['DB_ENGINE'] ?? 'sqlite'}'.toLowerCase();
     _dbEngine = (db == 'mysql' || db == 'sqlite') ? db : 'sqlite';
     final ocr = '${env['OCR_ENGINE'] ?? 'fast_plate_ocr'}'.toLowerCase();
-    _ocrEngine = ({'fast_plate_ocr', 'easyocr', 'paddle', 'none'}.contains(ocr)) ? ocr : 'fast_plate_ocr';
+    _ocrEngine = ({'fast_plate_ocr', 'easyocr', 'none'}.contains(ocr)) ? ocr : 'fast_plate_ocr';
     _ocrUseGpu = '${env['OCR_USE_GPU'] ?? '0'}' == '1';
     _ocrMinConfCtrl.text = '${env['OCR_MIN_CONFIDENCE'] ?? '0.40'}';
     _yoloConfCtrl.text = '${env['YOLO_CONFIDENCE'] ?? '0.35'}';
@@ -486,13 +485,6 @@ class _ServerPanelState extends State<ServerPanel> with SingleTickerProviderStat
       _statusErr = false;
       _statusMsg = '$label kopyalandı: $value';
     });
-  }
-
-  Future<void> _showModuleQr(String path) async {
-    await showDialog<void>(
-      context: context,
-      builder: (_) => QrCodeDialog(initialPath: path),
-    );
   }
 
   Future<void> _toggleAutostart(bool value) async {
@@ -1040,7 +1032,6 @@ class _ServerPanelState extends State<ServerPanel> with SingleTickerProviderStat
     final apiPort = toInt(net['api_port'] ?? _serverInfo?['api_port'] ?? 8000);
     final effectivePort = apiPort > 0 ? apiPort : 8000;
     final lanBase = '${net['base_url'] ?? p.lanBaseUrl}'.trim();
-    final mdnsBase = '${net['mdns_url'] ?? p.mdnsBaseUrl}'.trim();
     final lanListening = net['lan_listening'] == true || _apiHost == '0.0.0.0';
     final prefStale = net['preferred_stale'] == true;
 
@@ -1119,7 +1110,7 @@ class _ServerPanelState extends State<ServerPanel> with SingleTickerProviderStat
           ),
           const SizedBox(height: 16),
           Text(
-            'Ağ Erişimi, IP Değişikliği & Tablet Web Modülleri',
+            'Ağ Erişimi & LAN IP Ayarları',
             style: TextStyle(color: AppColors.blue, fontWeight: FontWeight.w800, fontSize: 13),
           ),
           const SizedBox(height: 8),
@@ -1134,7 +1125,7 @@ class _ServerPanelState extends State<ServerPanel> with SingleTickerProviderStat
               padding: const EdgeInsets.all(12),
               child: !online
                   ? Text(
-                      'Ağ kartı, güvenlik duvarı ve tablet QR linkleri sunucu çevrimiçiyken görüntülenir.',
+                      'Ağ erişimi ve güvenlik duvarı ayarları sunucu çevrimiçiyken görüntülenir.',
                       style: TextStyle(color: AppColors.textSecondary, fontSize: 12.5),
                     )
                   : Column(
@@ -1153,7 +1144,7 @@ class _ServerPanelState extends State<ServerPanel> with SingleTickerProviderStat
                               color: lanListening ? AppColors.green : AppColors.red,
                             ),
                             _InfoBadge(
-                              label: 'Aktif Tablet / LAN IP',
+                              label: 'Aktif LAN Adresi',
                               value: lanBase,
                               color: AppColors.blue,
                             ),
@@ -1185,7 +1176,7 @@ class _ServerPanelState extends State<ServerPanel> with SingleTickerProviderStat
                               border: Border.all(color: AppColors.red),
                             ),
                             child: Text(
-                              'Uyarı: Sunucu şu an yalnızca 127.0.0.1 dinliyor; Android tabletler bağlanamaz. Aşağıdaki .env bölümünden API_HOST değerini 0.0.0.0 yapıp sunucuyu yeniden başlatın.',
+                              'Uyarı: Sunucu şu an yalnızca 127.0.0.1 dinliyor; yerel ağdaki diğer cihazlar bağlanamaz. Aşağıdaki .env bölümünden API_HOST değerini 0.0.0.0 yapıp sunucuyu yeniden başlatın.',
                               style: TextStyle(color: AppColors.red, fontSize: 12, fontWeight: FontWeight.w700),
                             ),
                           ),
@@ -1277,68 +1268,6 @@ class _ServerPanelState extends State<ServerPanel> with SingleTickerProviderStat
                                 onPressed: _savingNetwork ? null : () => _saveNetworkPreference('$hostname.local'),
                               ),
                           ],
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          'Tablet Web Modülü Bağlantıları (IP değiştiğinde otomatik güncellenir)',
-                          style: TextStyle(color: AppColors.textSecondary, fontWeight: FontWeight.w700, fontSize: 12),
-                        ),
-                        const SizedBox(height: 6),
-                        for (final mod in [
-                          ('Web Kasa (İçeride Tahsilat)', '/cashier', Icons.point_of_sale, AppColors.green),
-                          ('Müşteri Ücret Ekranı', '/display', Icons.tv, AppColors.purple),
-                          ('Yıkama & Ek Hizmet Tableti', '/wash', Icons.local_car_wash_outlined, AppColors.blue),
-                          ('Fiyat Tarifesi Panosu', '/tariffs', Icons.payments_outlined, AppColors.amber),
-                        ])
-                          Container(
-                            margin: const EdgeInsets.only(bottom: 6),
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                            decoration: BoxDecoration(
-                              color: AppColors.bg,
-                              borderRadius: BorderRadius.circular(7),
-                              border: Border.all(color: AppColors.border),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(mod.$3, size: 17, color: mod.$4),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(mod.$1, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12)),
-                                      SelectableText(
-                                        '$lanBase${mod.$2}',
-                                        style: TextStyle(
-                                          color: AppColors.blue,
-                                          fontFamily: 'Consolas',
-                                          fontSize: 11.5,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                IconButton(
-                                  tooltip: 'URL Kopyala',
-                                  onPressed: () => _copyText('$lanBase${mod.$2}', mod.$1),
-                                  icon: const Icon(Icons.copy, size: 16),
-                                ),
-                                IconButton(
-                                  tooltip: 'Tablet için QR Kod Göster',
-                                  onPressed: () => _showModuleQr(mod.$2),
-                                  icon: Icon(Icons.qr_code_2, size: 18, color: AppColors.blue),
-                                ),
-                                IconButton(
-                                  tooltip: 'Tarayıcıda Aç',
-                                  onPressed: () => p.openExternalUrl('$lanBase${mod.$2}'),
-                                  icon: const Icon(Icons.open_in_new, size: 16),
-                                ),
-                              ],
-                            ),
-                          ),
-                        Text(
-                          'İpucu: Android tablet Chrome üzerinden açıp Menü → "Ana ekrana ekle" ile tam ekran uygulama (PWA) kurabilir; sabit duvar/bariyer tabletlerinde Fully Kiosk Browser kullanabilirsiniz. Başka PC kurulumunda adres değişirse $mdnsBase alternatifi de kullanılabilir.',
-                          style: TextStyle(color: AppColors.textSecondary, fontSize: 11),
                         ),
                       ],
                     ),
@@ -1467,7 +1396,6 @@ class _ServerPanelState extends State<ServerPanel> with SingleTickerProviderStat
                                           value: 'fast_plate_ocr',
                                           child: Text('FastPlateOCR (Önerilen - Çok Hızlı)')),
                                       DropdownMenuItem(value: 'easyocr', child: Text('EasyOCR (Yedek)')),
-                                      DropdownMenuItem(value: 'paddle', child: Text('PaddleOCR')),
                                       DropdownMenuItem(value: 'none', child: Text('Kapalı (Sadece Manuel)')),
                                     ],
                                     onChanged: (v) {

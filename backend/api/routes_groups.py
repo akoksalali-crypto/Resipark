@@ -1,7 +1,8 @@
 """Daire/Şirket havuz kotaları (subscriber_groups) ve misafir araç geçişleri (guest_passes) API'leri."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import re
+from datetime import date, datetime, timedelta
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -23,7 +24,9 @@ SB = db.site_blocks
 SG = db.subscriber_groups
 GP = db.guest_passes
 SUB = db.subscribers
+SP = db.subscriber_plates
 PS = db.parking_sessions
+INDEFINITE_END_DATE = date(2099, 12, 31)
 
 
 def _engine():
@@ -250,21 +253,39 @@ def _load_groups_with_occupancy(
         for b in conn.execute(select(SB.c.id, SB.c.name)).all()
     }
 
+    today = date.today()
     gids = [int(g.id) for g in groups]
     sub_rows = conn.execute(
-        select(SUB.c.id, SUB.c.group_id, SUB.c.plate_number, SUB.c.owner_name).where(SUB.c.group_id.in_(gids))
+        select(
+            SUB.c.id,
+            SUB.c.group_id,
+            SUB.c.plate_number,
+            SUB.c.owner_name,
+            SUB.c.phone,
+            SUB.c.is_active,
+            SUB.c.is_indefinite,
+            SUB.c.start_date,
+            SUB.c.end_date,
+        ).where(SUB.c.group_id.in_(gids))
     ).all()
     members_by_group: dict[int, list[dict]] = {gid: [] for gid in gids}
     sub_to_group: dict[int, int] = {}
     for sr in sub_rows:
         gid = int(sr.group_id)
         sub_to_group[int(sr.id)] = gid
+        is_indef = bool(getattr(sr, "is_indefinite", False))
         members_by_group.setdefault(gid, []).append(
             {
                 "id": int(sr.id),
                 "plate_number": sr.plate_number,
                 "plate_display": format_plate(sr.plate_number),
                 "owner_name": sr.owner_name or "",
+                "phone": sr.phone or "",
+                "is_active": bool(sr.is_active),
+                "is_indefinite": is_indef,
+                "start_date": sr.start_date.isoformat() if sr.start_date else None,
+                "end_date": sr.end_date.isoformat() if sr.end_date else None,
+                "days_left": None if (is_indef or sr.end_date is None) else (sr.end_date - today).days,
             }
         )
 
@@ -301,6 +322,7 @@ def _load_groups_with_occupancy(
         d["is_active"] = bool(d["is_active"])
         d["max_concurrent_vehicles"] = int(d.get("max_concurrent_vehicles") or 1)
         d["member_count"] = len(members)
+        d["active_member_count"] = sum(1 for m in members if m.get("is_active"))
         d["members"] = members
         d["active_count"] = len(active_list)
         d["active_plates"] = active_list
@@ -360,6 +382,135 @@ def delete_group(group_id: int):
             raise HTTPException(404, "Havuz grubu bulunamadı")
     _emit("GROUPS_CHANGED", {"id": group_id})
     return {"deleted": True, "id": group_id}
+
+
+class BulkGroupPlatesIn(BaseModel):
+    plates_text: str = ""
+    plates: list[str] = Field(default_factory=list)
+    owner_name: str = Field("", max_length=100)
+    phone: str = Field("", max_length=20)
+    is_indefinite: bool = True
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+
+
+class GroupToggleActiveIn(BaseModel):
+    is_active: Optional[bool] = None
+
+
+@router.post("/groups/{group_id}/bulk-plates", dependencies=_pool_deps)
+def bulk_add_group_plates(group_id: int, body: BulkGroupPlatesIn):
+    raw_items: list[str] = list(body.plates or [])
+    if body.plates_text.strip():
+        raw_items.extend(re.split(r"[\r\n,;]+", body.plates_text))
+    cleaned_raw = [x.strip() for x in raw_items if x and x.strip()]
+    if not cleaned_raw:
+        raise HTTPException(400, "En az bir plaka girmelisiniz.")
+
+    invalid: list[str] = []
+    normalized: list[str] = []
+    seen_norm: set[str] = set()
+    for item in cleaned_raw:
+        norm = normalize_plate(item)
+        if norm is None:
+            invalid.append(item)
+            continue
+        if norm not in seen_norm:
+            seen_norm.add(norm)
+            normalized.append(norm)
+
+    today = date.today()
+    s_date = body.start_date or today
+    if body.is_indefinite:
+        e_date = max(s_date, INDEFINITE_END_DATE)
+    else:
+        e_date = body.end_date or (s_date + timedelta(days=30))
+        if e_date < s_date:
+            raise HTTPException(400, "Bitiş tarihi başlangıçtan önce olamaz.")
+
+    created = 0
+    skipped = 0
+    conflicts: list[str] = []
+    with _engine().begin() as conn:
+        grow = conn.execute(select(SG).where(SG.c.id == group_id)).first()
+        if grow is None:
+            raise HTTPException(404, "Havuz grubu bulunamadı")
+        eff_owner = body.owner_name.strip() or grow.name
+        eff_phone = body.phone.strip() or (getattr(grow, "contact_phone", None) or "")
+        grp_active = bool(grow.is_active)
+
+        for plate in normalized:
+            existing = conn.execute(select(SUB.c.id, SUB.c.group_id).where(SUB.c.plate_number == plate)).first()
+            if existing is not None:
+                if existing.group_id == group_id:
+                    skipped += 1
+                else:
+                    conflicts.append(plate)
+                continue
+            res = conn.execute(
+                insert(SUB).values(
+                    plate_number=plate,
+                    owner_name=eff_owner[:100],
+                    phone=eff_phone[:20],
+                    start_date=s_date,
+                    end_date=e_date,
+                    is_indefinite=bool(body.is_indefinite),
+                    is_active=grp_active,
+                    max_concurrent_vehicles=1,
+                    sms_allowed=True,
+                    preferred_notify_channel="SMS",
+                    group_id=group_id,
+                )
+            )
+            sub_id = int(res.inserted_primary_key[0])
+            conn.execute(
+                insert(SP).values(
+                    subscriber_id=sub_id,
+                    plate_number=plate,
+                    plate_type="PRIMARY",
+                    is_active=grp_active,
+                )
+            )
+            created += 1
+
+        updated_group = _load_groups_with_occupancy(conn, group_id)[0]
+
+    _emit("GROUPS_CHANGED", {"id": group_id, "bulk_plates": created})
+    return {
+        "group_id": group_id,
+        "created": created,
+        "skipped": skipped,
+        "invalid": invalid,
+        "conflicts": conflicts,
+        "group": updated_group,
+    }
+
+
+@router.post("/groups/{group_id}/toggle-active", dependencies=_pool_deps)
+def toggle_group_active(group_id: int, body: Optional[GroupToggleActiveIn] = None):
+    with _engine().begin() as conn:
+        grow = conn.execute(select(SG).where(SG.c.id == group_id)).first()
+        if grow is None:
+            raise HTTPException(404, "Havuz grubu bulunamadı")
+        target = (not bool(grow.is_active)) if (body is None or body.is_active is None) else bool(body.is_active)
+        conn.execute(update(SG).where(SG.c.id == group_id).values(is_active=target))
+        sub_rows = conn.execute(select(SUB.c.id).where(SUB.c.group_id == group_id)).all()
+        sub_ids = [int(r.id) for r in sub_rows]
+        if sub_ids:
+            conn.execute(update(SUB).where(SUB.c.id.in_(sub_ids)).values(is_active=target))
+            conn.execute(
+                update(SP)
+                .where(and_(SP.c.subscriber_id.in_(sub_ids), SP.c.plate_type == "PRIMARY"))
+                .values(is_active=target)
+            )
+        updated_group = _load_groups_with_occupancy(conn, group_id)[0]
+    _emit("GROUPS_CHANGED", {"id": group_id, "is_active": target})
+    return {
+        "group_id": group_id,
+        "is_active": target,
+        "affected_members": len(sub_ids),
+        "group": updated_group,
+    }
 
 
 # ================================================================== MİSAFİR GEÇİŞLERİ

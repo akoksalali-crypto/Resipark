@@ -399,12 +399,18 @@ class ParkingService:
                         "group_max_concurrent": int(getattr(grow, "max_concurrent_vehicles", 1) or 1),
                         "group_overflow_policy": str(getattr(grow, "overflow_policy", "HOURLY_TARIFF") or "HOURLY_TARIFF").upper(),
                     }
+            is_indef = bool(getattr(r, "is_indefinite", False))
+            end_d = getattr(r, "end_date", None)
+            days_left = None if (is_indef or end_d is None) else (end_d - day).days
             return {
                 "id": sub_id,
                 "owner_name": r.owner_name or "",
                 "phone": (getattr(r, "phone", None) or "").strip(),
                 "preferred_notify_channel": (getattr(r, "preferred_notify_channel", None) or "SMS").upper(),
                 "max_concurrent_vehicles": int(getattr(r, "max_concurrent_vehicles", 1) or 1),
+                "is_indefinite": is_indef,
+                "end_date": end_d.isoformat() if end_d else None,
+                "days_left": days_left,
                 "plate_type": plate_type,
                 "group_id": grp["group_id"] if grp else None,
                 "group_name": grp["group_name"] if grp else None,
@@ -413,23 +419,33 @@ class ParkingService:
                 "group_overflow_policy": grp["group_overflow_policy"] if grp else None,
             }
 
+        valid_end_cond = or_(s.c.is_indefinite.is_(True), s.c.end_date >= day)
         if session_sub_id is not None:
             row = conn.execute(
                 select(s).where(
-                    and_(s.c.id == session_sub_id, s.c.is_active.is_(True), s.c.start_date <= day, s.c.end_date >= day)
+                    and_(s.c.id == session_sub_id, s.c.is_active.is_(True), s.c.start_date <= day, valid_end_cond)
                 )
             ).first()
             if row is not None:
                 return _sub_dict(int(row.id), row, "SUBSTITUTE")
         row = conn.execute(
             select(s).where(
-                and_(s.c.plate_number == plate, s.c.is_active.is_(True), s.c.start_date <= day, s.c.end_date >= day)
+                and_(s.c.plate_number == plate, s.c.is_active.is_(True), s.c.start_date <= day, valid_end_cond)
             )
         ).first()
         if row is not None:
             return _sub_dict(int(row.id), row, "PRIMARY")
         prow = conn.execute(
-            select(sp, s.c.owner_name, s.c.phone, s.c.max_concurrent_vehicles, s.c.preferred_notify_channel)
+            select(
+                sp,
+                s.c.owner_name,
+                s.c.phone,
+                s.c.max_concurrent_vehicles,
+                s.c.preferred_notify_channel,
+                s.c.end_date,
+                s.c.is_indefinite,
+                s.c.group_id,
+            )
             .select_from(sp.join(s, sp.c.subscriber_id == s.c.id))
             .where(
                 and_(
@@ -437,7 +453,7 @@ class ParkingService:
                     sp.c.is_active.is_(True),
                     s.c.is_active.is_(True),
                     s.c.start_date <= day,
-                    s.c.end_date >= day,
+                    valid_end_cond,
                     or_(sp.c.valid_from.is_(None), sp.c.valid_from <= day),
                     or_(sp.c.valid_until.is_(None), sp.c.valid_until >= day),
                 )
@@ -697,6 +713,10 @@ class ParkingService:
             "unfinished_services": unfinished,
             "is_subscriber": is_sub,
             "subscriber_name": sub_info["owner_name"] if (is_sub and sub_info) else None,
+            "subscriber_is_indefinite": bool(sub_info.get("is_indefinite")) if (is_sub and sub_info) else False,
+            "subscriber_end_date": sub_info.get("end_date") if (is_sub and sub_info) else None,
+            "subscriber_days_left": sub_info.get("days_left") if (is_sub and sub_info) else None,
+            "pool_group_name": sub_info.get("group_name") if (is_sub and sub_info) else None,
             "guest_pass": {
                 "id": int(guest_pass["id"]),
                 "host_name": guest_pass["host_name"],
@@ -1212,7 +1232,11 @@ class ParkingService:
             "gate": "ENTRY", "plate_number": plate, "plate_display": format_plate(plate), "raw_text": raw,
             "confidence": conf, "session": session, "duplicate": duplicate, "warning": warning,
             "is_subscriber": is_sub, "is_pool_subscriber": is_pool_sub,
-            "pool_group_name": sub_info.get("group_name") if sub_info else None,
+            "subscriber_name": sub_info["owner_name"] if (is_sub and sub_info) else None,
+            "subscriber_is_indefinite": bool(sub_info.get("is_indefinite")) if (is_sub and sub_info) else False,
+            "subscriber_end_date": sub_info.get("end_date") if (is_sub and sub_info) else None,
+            "subscriber_days_left": sub_info.get("days_left") if (is_sub and sub_info) else None,
+            "pool_group_name": sub_info.get("group_name") if (is_sub and sub_info) else None,
             "is_vip": is_vip, "is_guest": guest_pass is not None, "quota_exceeded": quota_exceeded,
             "is_foreign_plate": is_foreign, "country_code": session.get("country_code", cc),
             "image_path": image_path, "camera_role": camera_role, "barrier": barrier,
@@ -1229,6 +1253,7 @@ class ParkingService:
                 "exit_time": ts, "camera_role": camera_role, "is_foreign_plate": is_foreign, "country_code": cc}
         preview = None
         is_sub = False
+        sub_info = None
         candidates: list[dict] = []
         with db.get_engine().begin() as conn:
             session = self._active_session(conn, plate)
@@ -1248,7 +1273,8 @@ class ParkingService:
                 preview = self._build_preview(conn, session, ts, image_path or session.exit_image_path)
                 preview.update(raw_text=raw, confidence=conf, image_path=image_path, camera_role=camera_role)
             else:
-                is_sub = self._active_subscriber(conn, plate, ts.date()) is not None
+                sub_info = self._resolve_subscriber(conn, plate, ts.date())
+                is_sub = sub_info is not None
                 if not is_sub:
                     candidates = self._fuzzy_candidates(conn, plate, ts, image_path)
 
@@ -1265,10 +1291,23 @@ class ParkingService:
                 self.emit("KIOSK_AUTO_DETECT", preview)
             return {"status": "EXIT_PAYMENT_REQUIRED", **preview}
 
-        if is_sub:
+        if is_sub and sub_info is not None:
             barrier = self.open_barrier("EXIT", "AUTO_SUBSCRIBER", plate, "Aktif oturum yok - abone çıkışı")
-            data = {**base, "auto_opened": True, "payment_method": "SUBSCRIBER", "fee": 0.0,
-                    "barrier": barrier, "session": None, "warning": "Abone aracı için açık giriş kaydı bulunamadı."}
+            data = {
+                **base,
+                "auto_opened": True,
+                "payment_method": "SUBSCRIBER",
+                "is_subscriber": True,
+                "subscriber_name": sub_info.get("owner_name"),
+                "subscriber_is_indefinite": bool(sub_info.get("is_indefinite")),
+                "subscriber_end_date": sub_info.get("end_date"),
+                "subscriber_days_left": sub_info.get("days_left"),
+                "pool_group_name": sub_info.get("group_name"),
+                "fee": 0.0,
+                "barrier": barrier,
+                "session": None,
+                "warning": "Abone aracı için açık giriş kaydı bulunamadı.",
+            }
             self.emit("EXIT_EVENT", data)
             return {"status": "EXIT_OPENED", **data}
 
@@ -1781,6 +1820,12 @@ class ParkingService:
             "gate": "EXIT", "plate_number": plate, "plate_display": format_plate(plate), "session": session,
             "is_foreign_plate": bool(session.get("is_foreign_plate")),
             "country_code": session.get("country_code", "TR"),
+            "is_subscriber": bool(preview.get("is_subscriber")),
+            "subscriber_name": preview.get("subscriber_name"),
+            "subscriber_is_indefinite": bool(preview.get("subscriber_is_indefinite")),
+            "subscriber_end_date": preview.get("subscriber_end_date"),
+            "subscriber_days_left": preview.get("subscriber_days_left"),
+            "pool_group_name": preview.get("pool_group_name"),
             "payment_method": eff_method, "fee": float(fee), "paid_amount": float(paid), "auto_opened": auto,
             "duration_text": preview["duration_text"], "barrier": barrier,
             "image_path": exit_image_path, "exit_image_path": exit_image_path,
@@ -1885,7 +1930,7 @@ class ParkingService:
                 ).first()
                 if sub is None:
                     raise ServiceError("Abone bulunamadı.", 404)
-                if not sub.is_active or not (sub.start_date <= today <= sub.end_date):
+                if not sub.is_active or not (sub.start_date <= today and (bool(getattr(sub, "is_indefinite", False)) or today <= sub.end_date)):
                     raise ServiceError("Seçilen abone bugün aktif/geçerli değil.")
                 max_cars = int(getattr(sub, "max_concurrent_vehicles", 1) or 1)
                 active_cnt = self._active_subscriber_count(conn, subscriber_id, exclude_session_id=session_id)
@@ -2031,8 +2076,11 @@ class ParkingService:
                     gp_by_plate[gpr.plate_number] = gpr
             subs_rows = conn.execute(
                 select(db.subscribers.c.id, db.subscribers.c.plate_number).where(
-                    and_(db.subscribers.c.is_active.is_(True), db.subscribers.c.start_date <= ts.date(),
-                         db.subscribers.c.end_date >= ts.date())
+                    and_(
+                        db.subscribers.c.is_active.is_(True),
+                        db.subscribers.c.start_date <= ts.date(),
+                        or_(db.subscribers.c.is_indefinite.is_(True), db.subscribers.c.end_date >= ts.date()),
+                    )
                 )
             ).all()
             subs_primary = {r.plate_number for r in subs_rows}

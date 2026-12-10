@@ -173,3 +173,50 @@ def test_resipark_blocks_bulk_units_residents_guests_and_logs():
                 assert g_after["block_id"] is None
         finally:
             _cleanup(plates, group_ids, sub_ids, block_ids)
+
+
+def test_resipark_indefinite_residents_bulk_plates_and_toggle_active():
+    plates = ["34RES201", "34RES202"]
+    group_ids: list[int] = []
+    sub_ids: list[int] = []
+    _cleanup(plates, [], [], [])
+
+    with TestClient(app) as c:
+        login = c.post("/api/auth/verify-pin", json={"pin": "2411"})
+        assert login.status_code == 200
+        hdr = {"X-Admin-Token": login.json()["token"]}
+
+        try:
+            gr = c.post(
+                "/api/groups",
+                json={
+                    "name": "Gül Blok Daire 7",
+                    "group_type": "RESIDENCE_UNIT",
+                    "max_concurrent_vehicles": 2,
+                    "overflow_policy": "BLOCK_ENTRY",
+                },
+                headers=hdr,
+            )
+            assert gr.status_code == 200
+            gid = int(gr.json()["id"])
+            group_ids.append(gid)
+
+            bulk = c.post(
+                f"/api/groups/{gid}/bulk-plates",
+                json={"plates_text": "34RES201\n34RES202", "is_indefinite": True},
+                headers=hdr,
+            )
+            assert bulk.status_code == 200, bulk.text
+            assert bulk.json()["created"] == 2
+            sub_ids.extend(int(m["id"]) for m in bulk.json()["group"]["members"])
+            assert all(m["is_indefinite"] is True and m["days_left"] is None for m in bulk.json()["group"]["members"])
+
+            t_off = c.post(f"/api/groups/{gid}/toggle-active", json={"is_active": False}, headers=hdr)
+            assert t_off.status_code == 200
+            assert t_off.json()["is_active"] is False
+
+            t_on = c.post(f"/api/groups/{gid}/toggle-active", json={"is_active": True}, headers=hdr)
+            assert t_on.status_code == 200
+            assert t_on.json()["is_active"] is True
+        finally:
+            _cleanup(plates, group_ids, sub_ids, [])

@@ -181,6 +181,7 @@ subscribers = Table(
     Column("phone", String(20)),
     Column("start_date", Date, nullable=False),
     Column("end_date", Date, nullable=False),
+    Column("is_indefinite", Boolean, nullable=False, server_default=false()),
     Column("is_active", Boolean, nullable=False, server_default=true()),
     Column("max_concurrent_vehicles", Integer, nullable=False, server_default="1"),
     Column("sms_allowed", Boolean, nullable=False, server_default=true()),
@@ -778,6 +779,7 @@ def _ensure_columns(eng: Engine) -> None:
             ("sms_error", "VARCHAR(255) NULL", "VARCHAR(255) NULL"),
         ],
         "subscribers": [
+            ("is_indefinite", "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0"),
             ("preferred_notify_channel", "VARCHAR(16) NOT NULL DEFAULT 'SMS'", "VARCHAR(16) NOT NULL DEFAULT 'SMS'"),
             ("tax_id", "VARCHAR(11) NULL", "VARCHAR(11) NULL"),
             ("contract_fee", "DECIMAL(10,2) NULL", "NUMERIC(10, 2) NULL"),

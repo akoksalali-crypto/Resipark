@@ -12,7 +12,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select
 
 from core import server_control
 from core.anpr_engine import format_plate, normalize_foreign_plate, normalize_plate
@@ -167,7 +167,13 @@ def quick_subscribers():
     with db.get_engine().connect() as conn:
         rows = conn.execute(
             select(s.c.id, s.c.plate_number, s.c.owner_name, s.c.max_concurrent_vehicles)
-            .where(and_(s.c.is_active.is_(True), s.c.start_date <= today, s.c.end_date >= today))
+            .where(
+                and_(
+                    s.c.is_active.is_(True),
+                    s.c.start_date <= today,
+                    or_(s.c.is_indefinite.is_(True), s.c.end_date >= today),
+                )
+            )
             .order_by(s.c.owner_name, s.c.plate_number)
         ).all()
     return [

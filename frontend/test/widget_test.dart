@@ -118,13 +118,33 @@ void main() {
         value: provider,
         child: MaterialApp(
           theme: AppTheme.build(provider.activeTheme),
-          home: Scaffold(body: BlocksPoolsPanel(onClose: () {})),
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 480,
+                height: 700,
+                child: BlocksPoolsPanel(onClose: () {}),
+              ),
+            ),
+          ),
         ),
       ),
     );
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('Blok & Daire Yönetimi'), findsOneWidget);
+    expect(find.byIcon(Icons.open_in_full), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.open_in_full));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byIcon(Icons.close_fullscreen), findsOneWidget);
+    expect(find.byKey(const Key('blocks_pools_split_divider')), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.close_fullscreen));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byIcon(Icons.close_fullscreen), findsNothing);
 
     provider.currentExit = ExitPreview(
       sessionId: 12,

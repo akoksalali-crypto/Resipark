@@ -437,12 +437,7 @@ def get_network_summary(settings_store: Any = None) -> dict[str, Any]:
         "base_url": base_url,
         "hostname_url": f"http://{hostname}:{port}",
         "mdns_url": f"http://{hostname}.local:{port}",
-        "module_urls": {
-            "cashier": f"{base_url}/cashier",
-            "display": f"{base_url}/display",
-            "wash": f"{base_url}/wash",
-            "tariffs": f"{base_url}/tariffs",
-        },
+        "module_urls": {},
     }
 
 

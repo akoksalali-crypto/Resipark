@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS `subscribers` (
   `phone` VARCHAR(20) NULL,
   `start_date` DATE NOT NULL,
   `end_date` DATE NOT NULL,
+  `is_indefinite` BOOLEAN NOT NULL DEFAULT FALSE,
   `is_active` BOOLEAN NOT NULL DEFAULT TRUE,
   `max_concurrent_vehicles` INT NOT NULL DEFAULT 1,
   `sms_allowed` BOOLEAN NOT NULL DEFAULT TRUE,
