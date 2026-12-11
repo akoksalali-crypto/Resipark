@@ -12,7 +12,7 @@ from sqlalchemy import and_, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from core import camera_discovery, contract_service, edition_manager, maintenance, receipt_printer, server_control, sms_service
-from core.anpr_engine import format_plate, normalize_plate
+from core.anpr_engine import format_plate, is_valid_plate, normalize_manual_plate, normalize_plate
 from core.auth import require_admin
 from core.hardware_relay import RelayController
 from core.parking_service import ServiceError
@@ -305,7 +305,7 @@ def simulate_tariff(body: TariffSimulateIn):
 
 # ================================================================== ABONELER
 class SubscriberIn(BaseModel):
-    plate_number: str = Field(..., min_length=5, max_length=20)
+    plate_number: str = Field(..., min_length=3, max_length=20)
     owner_name: str = Field("", max_length=100)
     phone: str = Field("", max_length=20)
     start_date: date
@@ -329,9 +329,9 @@ class SubscriberIn(BaseModel):
                 raise ValueError("Süreli abonelik için bitiş tarihi zorunludur")
             if self.end_date < self.start_date:
                 raise ValueError("Bitiş tarihi başlangıçtan önce olamaz")
-        plate = normalize_plate(self.plate_number)
+        plate = normalize_manual_plate(self.plate_number, allow_foreign=True)
         if plate is None:
-            raise ValueError(f"Geçersiz Türk plaka formatı: {self.plate_number}")
+            raise ValueError(f"Geçersiz plaka formatı (3-16 harf/rakam olmalıdır): {self.plate_number}")
         self.plate_number = plate
         if self.tax_id is not None:
             digits = "".join(ch for ch in self.tax_id.strip() if ch.isdigit())
@@ -345,7 +345,7 @@ class SubscriberIn(BaseModel):
 
 
 class SubscriberPlateIn(BaseModel):
-    plate_number: str = Field(..., min_length=5, max_length=20)
+    plate_number: str = Field(..., min_length=3, max_length=20)
     plate_type: Literal["PRIMARY", "SUBSTITUTE", "SECONDARY"] = "SUBSTITUTE"
     valid_from: Optional[date] = None
     valid_until: Optional[date] = None
@@ -353,9 +353,9 @@ class SubscriberPlateIn(BaseModel):
 
     @model_validator(mode="after")
     def _check(self):
-        plate = normalize_plate(self.plate_number)
+        plate = normalize_manual_plate(self.plate_number, allow_foreign=True)
         if plate is None:
-            raise ValueError(f"Geçersiz Türk plaka formatı: {self.plate_number}")
+            raise ValueError(f"Geçersiz plaka formatı (3-16 harf/rakam olmalıdır): {self.plate_number}")
         self.plate_number = plate
         if self.valid_from and self.valid_until and self.valid_until < self.valid_from:
             raise ValueError("Bitiş tarihi başlangıçtan önce olamaz")
@@ -394,6 +394,7 @@ def _sub_out(
     is_indef = bool(d.get("is_indefinite", False))
     d["is_indefinite"] = is_indef
     d["plate_display"] = format_plate(d["plate_number"])
+    d["is_foreign_plate"] = not is_valid_plate(d["plate_number"])
     d["is_valid_today"] = bool(d["is_active"]) and d["start_date"] <= today and (is_indef or today <= d["end_date"])
     d["days_left"] = None if is_indef else (d["end_date"] - today).days
     d["max_concurrent_vehicles"] = int(d.get("max_concurrent_vehicles") or 1)
@@ -424,6 +425,7 @@ def _load_plates_by_sub(conn, sub_ids: list[int] | None = None) -> dict[int, lis
     for r in rows:
         d = _row(r)
         d["plate_display"] = format_plate(d["plate_number"])
+        d["is_foreign_plate"] = not is_valid_plate(d["plate_number"])
         grouped.setdefault(int(d["subscriber_id"]), []).append(d)
     return grouped
 
@@ -643,6 +645,7 @@ def add_subscriber_plate(sub_id: int, p: SubscriberPlateIn):
         ).first()
     d = _row(row)
     d["plate_display"] = format_plate(d["plate_number"])
+    d["is_foreign_plate"] = not is_valid_plate(d["plate_number"])
     return d
 
 
@@ -1083,6 +1086,42 @@ class ProbeNvrRequest(BaseModel):
         return self
 
 
+class ProbeIpRequest(BaseModel):
+    ip: str = Field(..., min_length=1, max_length=255)
+    port: int = Field(554, ge=1, le=65535)
+
+
+class AutoProbeRequest(BaseModel):
+    host: str = Field(..., min_length=1, max_length=255)
+    port: int = Field(554, ge=1, le=65535)
+    username: str = "admin"
+    password: str = ""
+    stream: Literal["main", "sub"] = "main"
+    preferred_brand: str = "auto"
+
+
+class SmartConnectRequest(BaseModel):
+    host: str = ""
+    port: int = Field(554, ge=1, le=65535)
+    username: str = "admin"
+    password: str = ""
+    stream: Literal["main", "sub"] = "main"
+    brand: str = "auto"
+    start_channel: int = Field(1, ge=1, le=64)
+    end_channel: int = Field(8, ge=1, le=64)
+    raw_rtsp_url: str = ""
+
+    @model_validator(mode="after")
+    def _check_input(self):
+        if not (self.raw_rtsp_url or "").strip() and not (self.host or "").strip():
+            raise ValueError("IP adresi veya ham RTSP URL girilmelidir.")
+        if self.end_channel < self.start_channel:
+            raise ValueError("Bitiş kanalı başlangıç kanalından küçük olamaz.")
+        if self.end_channel - self.start_channel >= 16:
+            raise ValueError("Tek seferde en fazla 16 kanal taranabilir.")
+        return self
+
+
 @router.get("/cameras/presets")
 def camera_presets():
     return {
@@ -1132,6 +1171,41 @@ def camera_probe_nvr(req: ProbeNvrRequest):
             req.start_channel, req.end_channel, req.stream,
         )
         return {"channels": channels}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/cameras/probe-ip")
+def camera_probe_ip(req: ProbeIpRequest):
+    return camera_discovery.probe_single_ip(req.ip, port=req.port)
+
+
+@router.post("/cameras/auto-probe")
+def camera_auto_probe(req: AutoProbeRequest):
+    return camera_discovery.auto_probe_camera_rtsp(
+        host=req.host,
+        port=req.port,
+        username=req.username,
+        password=req.password,
+        stream=req.stream,
+        preferred_brand=req.preferred_brand,
+    )
+
+
+@router.post("/cameras/smart-connect")
+def camera_smart_connect(req: SmartConnectRequest):
+    try:
+        return camera_discovery.smart_connect_camera(
+            host=req.host,
+            port=req.port,
+            username=req.username,
+            password=req.password,
+            stream=req.stream,
+            brand=req.brand,
+            start_channel=req.start_channel,
+            end_channel=req.end_channel,
+            raw_rtsp_url=req.raw_rtsp_url,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1327,3 +1401,22 @@ def server_network_update(body: ServerNetworkUpdate):
 def server_firewall_allow(body: ServerFirewallUpdate | None = None):
     port = body.port if body and body.port else None
     return server_control.ensure_firewall_rule(port)
+
+
+class DemoToggleRequest(BaseModel):
+    enabled: bool
+    cooldown_seconds: Optional[int] = Field(30, ge=0, le=3600)
+
+
+@router.get("/demo/status")
+def demo_status():
+    if ctx.service is None:
+        raise HTTPException(503, "Servis hazır değil")
+    return ctx.service.demo_status()
+
+
+@router.post("/demo/toggle")
+def demo_toggle(body: DemoToggleRequest):
+    if ctx.service is None:
+        raise HTTPException(503, "Servis hazır değil")
+    return ctx.service.set_demo_mode(body.enabled, cooldown_seconds=body.cooldown_seconds)

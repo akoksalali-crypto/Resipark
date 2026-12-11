@@ -48,6 +48,12 @@ String durationText(int minutes) {
 }
 
 final _plateRe = RegExp(r'^(\d{2})([A-Z]{1,3})(\d{2,4})$');
+final _trStrictPlateRe = RegExp(r'^(0[1-9]|[1-7][0-9]|8[01])[A-Z]{1,3}\d{2,4}$');
+
+bool isTurkishPlate(String? plate) {
+  if (plate == null) return false;
+  return _trStrictPlateRe.hasMatch(normalizeInput(plate));
+}
 
 String plateDisplay(String? plate) {
   if (plate == null) return '-';

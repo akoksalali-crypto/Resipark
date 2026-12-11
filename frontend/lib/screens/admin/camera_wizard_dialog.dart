@@ -7,13 +7,14 @@ import 'package:provider/provider.dart';
 import '../../core/theme.dart';
 import '../../state/parking_provider.dart';
 
-/// NVR Kanal Tarama & Doğrudan Switch PoE Kamera Keşif Sihirbazı.
-/// Seçilen giriş/çıkış URL'lerini `{'entry': ..., 'exit': ...}` olarak döndürür.
+/// Tek ekranlı akıllı NVR & IP Kamera kurulum sihirbazı (6 kanal destekli).
 class CameraWizardDialog extends StatefulWidget {
   final String initialEntryUrl;
   final String initialEntryRearUrl;
   final String initialExitUrl;
   final String initialExitRearUrl;
+  final String initialSideLeftUrl;
+  final String initialSideRightUrl;
   final void Function(Map<String, String> urls) onApply;
   final VoidCallback onCancel;
 
@@ -23,6 +24,8 @@ class CameraWizardDialog extends StatefulWidget {
     this.initialEntryRearUrl = '',
     required this.initialExitUrl,
     this.initialExitRearUrl = '',
+    this.initialSideLeftUrl = '',
+    this.initialSideRightUrl = '',
     required this.onApply,
     required this.onCancel,
   });
@@ -31,33 +34,28 @@ class CameraWizardDialog extends StatefulWidget {
   State<CameraWizardDialog> createState() => _CameraWizardDialogState();
 }
 
-class _CameraWizardDialogState extends State<CameraWizardDialog>
-    with SingleTickerProviderStateMixin {
-  late final TabController _tabs;
+class _CameraWizardDialogState extends State<CameraWizardDialog> {
+  final _hostCtrl = TextEditingController();
+  final _userCtrl = TextEditingController(text: 'admin');
+  final _passCtrl = TextEditingController();
+  final _portCtrl = TextEditingController(text: '554');
+  final _startChCtrl = TextEditingController(text: '1');
+  final _endChCtrl = TextEditingController(text: '8');
+  final _rawRtspCtrl = TextEditingController();
+  final _subnetCtrl = TextEditingController();
 
-  // NVR form
-  String _brand = 'hikvision';
-  final _nvrHost = TextEditingController(text: '192.168.1.200');
-  final _nvrPort = TextEditingController(text: '554');
-  final _nvrUser = TextEditingController(text: 'admin');
-  final _nvrPass = TextEditingController();
-  final _startCh = TextEditingController(text: '1');
-  final _endCh = TextEditingController(text: '8');
+  String _brand = 'auto';
   String _stream = 'main';
-  bool _hidePass = true;
+  bool _obscurePass = true;
+  bool _showAdvanced = false;
+  bool _showEmptyChannels = false;
+  bool _connecting = false;
+  bool _discovering = false;
+  bool _authError = false;
+  String? _errorText;
+  String? _infoText;
 
-  // Ağ keşfi form
-  String _discoverMode = 'ALL';
-  final _subnetCtrl = TextEditingController(text: '192.168.1.0/24');
-
-  // Seçimler
-  String _selectedEntry = '';
-  String _selectedEntryRear = '';
-  String _selectedExit = '';
-  String _selectedExitRear = '';
-
-  // Durumlar
-  List<Map<String, dynamic>> _brands = [
+  List<Map<String, dynamic>> _brands = const [
     {'id': 'hikvision', 'label': 'Hikvision / HiLook'},
     {'id': 'dahua', 'label': 'Dahua'},
     {'id': 'uniview', 'label': 'Uniview (UNV)'},
@@ -65,34 +63,67 @@ class _CameraWizardDialogState extends State<CameraWizardDialog>
     {'id': 'tiandy', 'label': 'Tiandy'},
     {'id': 'generic', 'label': 'Genel ONVIF / RTSP'},
   ];
-  bool _probing = false;
-  bool _discovering = false;
-  String? _nvrError;
-  String? _discoverError;
-  List<Map<String, dynamic>> _probeResults = [];
+
   List<Map<String, dynamic>> _devices = [];
+  List<Map<String, dynamic>> _channels = [];
+
+  String _entryUrl = '';
+  String _entryRearUrl = '';
+  String _exitUrl = '';
+  String _exitRearUrl = '';
+  String _sideLeftUrl = '';
+  String _sideRightUrl = '';
 
   @override
   void initState() {
     super.initState();
-    _tabs = TabController(length: 2, vsync: this);
-    _selectedEntry = widget.initialEntryUrl;
-    _selectedEntryRear = widget.initialEntryRearUrl;
-    _selectedExit = widget.initialExitUrl;
-    _selectedExitRear = widget.initialExitRearUrl;
+    _entryUrl = widget.initialEntryUrl;
+    _entryRearUrl = widget.initialEntryRearUrl;
+    _exitUrl = widget.initialExitUrl;
+    _exitRearUrl = widget.initialExitRearUrl;
+    _sideLeftUrl = widget.initialSideLeftUrl;
+    _sideRightUrl = widget.initialSideRightUrl;
+    _prefillHostFromInitial();
     _loadPresets();
+  }
+
+  void _prefillHostFromInitial() {
+    for (final candidate in [
+      widget.initialEntryUrl,
+      widget.initialExitUrl,
+      widget.initialEntryRearUrl,
+      widget.initialExitRearUrl,
+    ]) {
+      final raw = candidate.trim();
+      if (raw.toLowerCase().startsWith('rtsp://')) {
+        try {
+          final uri = Uri.parse(raw);
+          if (uri.host.isNotEmpty) {
+            _hostCtrl.text = uri.host;
+            if (uri.port > 0) _portCtrl.text = '${uri.port}';
+            if (uri.userInfo.isNotEmpty) {
+              final parts = uri.userInfo.split(':');
+              if (parts.isNotEmpty && parts[0].isNotEmpty) {
+                _userCtrl.text = Uri.decodeComponent(parts[0]);
+              }
+            }
+            break;
+          }
+        } catch (_) {}
+      }
+    }
   }
 
   @override
   void dispose() {
-    _tabs.dispose();
     for (final c in [
-      _nvrHost,
-      _nvrPort,
-      _nvrUser,
-      _nvrPass,
-      _startCh,
-      _endCh,
+      _hostCtrl,
+      _userCtrl,
+      _passCtrl,
+      _portCtrl,
+      _startChCtrl,
+      _endChCtrl,
+      _rawRtspCtrl,
       _subnetCtrl,
     ]) {
       c.dispose();
@@ -102,9 +133,10 @@ class _CameraWizardDialogState extends State<CameraWizardDialog>
 
   Future<void> _loadPresets() async {
     try {
-      final res = await context.read<ParkingProvider>().api.get(
-        '/api/admin/cameras/presets',
-      );
+      final res = await context
+          .read<ParkingProvider>()
+          .api
+          .get('/api/admin/cameras/presets');
       if (!mounted || res is! Map) return;
       setState(() {
         if (res['brands'] is List && (res['brands'] as List).isNotEmpty) {
@@ -121,486 +153,379 @@ class _CameraWizardDialogState extends State<CameraWizardDialog>
     } catch (_) {}
   }
 
-  Future<void> _probeNvr() async {
-    final host = _nvrHost.text.trim();
-    final port = int.tryParse(_nvrPort.text.trim()) ?? 554;
-    final start = int.tryParse(_startCh.text.trim()) ?? 1;
-    final end = int.tryParse(_endCh.text.trim()) ?? start;
-    if (host.isEmpty) {
-      setState(() => _nvrError = 'NVR IP adresi zorunludur.');
-      return;
-    }
-    setState(() {
-      _probing = true;
-      _nvrError = null;
-      _probeResults = [];
-    });
-    try {
-      final res = await context.read<ParkingProvider>().api.post(
-        '/api/admin/cameras/probe-nvr',
-        {
-          'brand': _brand,
-          'host': host,
-          'port': port,
-          'username': _nvrUser.text.trim(),
-          'password': _nvrPass.text,
-          'start_channel': start,
-          'end_channel': end,
-          'stream': _stream,
-        },
-        const Duration(seconds: 75),
-      );
-      if (!mounted) return;
-      if (res is Map && res['channels'] is List) {
-        setState(() {
-          _probeResults = (res['channels'] as List)
-              .whereType<Map>()
-              .map((e) => Map<String, dynamic>.from(e))
-              .toList();
-        });
-      }
-    } catch (e) {
-      if (mounted) setState(() => _nvrError = '$e');
-    } finally {
-      if (mounted) setState(() => _probing = false);
-    }
-  }
-
-  Future<void> _testSingleNvrChannel() async {
-    final host = _nvrHost.text.trim();
-    final port = int.tryParse(_nvrPort.text.trim()) ?? 554;
-    final ch = int.tryParse(_startCh.text.trim()) ?? 1;
-    if (host.isEmpty) {
-      setState(() => _nvrError = 'NVR IP adresi zorunludur.');
-      return;
-    }
-    setState(() {
-      _probing = true;
-      _nvrError = null;
-    });
-    try {
-      final api = context.read<ParkingProvider>().api;
-      final built = await api.post('/api/admin/cameras/build-rtsp', {
-        'brand': _brand,
-        'host': host,
-        'port': port,
-        'username': _nvrUser.text.trim(),
-        'password': _nvrPass.text,
-        'channel': ch,
-        'stream': _stream,
-      });
-      final url = (built as Map)['rtsp_url'].toString();
-      final testRes = await api.post('/api/admin/cameras/test', {
-        'source': url,
-      }, const Duration(seconds: 20));
-      if (!mounted) return;
-      final item = {
-        'channel': ch,
-        'rtsp_url': url,
-        ...Map<String, dynamic>.from(testRes as Map),
-      };
-      setState(() {
-        _probeResults = [item];
-      });
-    } catch (e) {
-      if (mounted) setState(() => _nvrError = '$e');
-    } finally {
-      if (mounted) setState(() => _probing = false);
-    }
-  }
-
   Future<void> _discoverNetwork() async {
     setState(() {
       _discovering = true;
-      _discoverError = null;
-      _devices = [];
+      _errorText = null;
     });
     try {
       final res = await context.read<ParkingProvider>().api.post(
         '/api/admin/cameras/discover',
-        {'mode': _discoverMode, 'subnet': _subnetCtrl.text.trim()},
-        const Duration(seconds: 45),
+        {
+          'mode': 'ALL',
+          if (_subnetCtrl.text.trim().isNotEmpty)
+            'subnet': _subnetCtrl.text.trim(),
+        },
       );
       if (!mounted) return;
-      if (res is Map && res['devices'] is List) {
-        setState(() {
-          _devices = (res['devices'] as List)
+      final list = (res is Map && res['devices'] is List)
+          ? (res['devices'] as List)
               .whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))
-              .toList();
-        });
-      }
+              .toList()
+          : <Map<String, dynamic>>[];
+      setState(() {
+        _devices = list;
+        if (list.isEmpty) {
+          _infoText =
+              'Ağda otomatik ONVIF/RTSP cihazı bulunamadı. IP adresini elle girebilirsiniz.';
+        } else {
+          _infoText =
+              '${list.length} ağ cihazı bulundu. Bir cihaza tıklayıp "Kameraları Bul" butonuna basın.';
+        }
+      });
     } catch (e) {
-      if (mounted) setState(() => _discoverError = '$e');
+      if (!mounted) return;
+      setState(() => _errorText = 'Ağ taraması başarısız: $e');
     } finally {
       if (mounted) setState(() => _discovering = false);
     }
   }
 
-  Future<void> _connectDirectCamera(Map<String, dynamic> device) async {
-    final ip = '${device['ip']}';
-    final xaddrs = device['xaddrs'] is List
-        ? (device['xaddrs'] as List)
-        : const [];
-    final xaddr = xaddrs.isNotEmpty ? '${xaddrs.first}' : null;
-    var camBrand = '${device['brand_hint'] ?? 'generic'}';
-    if (!_brands.any((b) => b['id'] == camBrand)) camBrand = 'generic';
-    final userCtrl = TextEditingController(text: 'admin');
-    final passCtrl = TextEditingController();
-    var stream = 'main';
-    var testing = false;
-    Map<String, dynamic>? result;
-    String? builtUrl;
+  Future<void> _smartConnect() async {
+    final raw = _rawRtspCtrl.text.trim();
+    final host = _hostCtrl.text.trim();
+    if (raw.isEmpty && host.isEmpty) {
+      setState(() {
+        _errorText = 'IP adresi veya gelişmiş alanda ham RTSP URL girin.';
+        _authError = false;
+      });
+      return;
+    }
 
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setS) {
-          Future<void> runTest() async {
-            setS(() {
-              testing = true;
-              result = null;
-            });
-            try {
-              final api = context.read<ParkingProvider>().api;
-              final built = await api.post('/api/admin/cameras/build-rtsp', {
-                'brand': camBrand,
-                'host': ip,
-                'port': 554,
-                'username': userCtrl.text.trim(),
-                'password': passCtrl.text,
-                'channel': 1,
-                'stream': stream,
-                if (xaddr != null && xaddr.isNotEmpty) 'xaddr': xaddr,
-              });
-              builtUrl = (built as Map)['rtsp_url'].toString();
-              final res = await api.post('/api/admin/cameras/test', {
-                'source': builtUrl,
-              }, const Duration(seconds: 20));
-              if (ctx.mounted) {
-                setS(() {
-                  testing = false;
-                  result = Map<String, dynamic>.from(res as Map);
-                });
-              }
-            } catch (e) {
-              if (ctx.mounted) {
-                setS(() {
-                  testing = false;
-                  result = {'ok': false, 'error': '$e'};
-                });
-              }
-            }
-          }
+    setState(() {
+      _connecting = true;
+      _errorText = null;
+      _infoText = null;
+      _authError = false;
+    });
 
-          return AlertDialog(
-            title: Text('Doğrudan Kamera Bağla ($ip)'),
-            content: SizedBox(
-              width: 480,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: InputDecorator(
-                            decoration: const InputDecoration(
-                              labelText: 'Kamera Markası',
-                            ),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<String>(
-                                isDense: true,
-                                value: camBrand,
-                                items: _brands
-                                    .map(
-                                      (b) => DropdownMenuItem(
-                                        value: '${b['id']}',
-                                        child: Text('${b['label']}'),
-                                      ),
-                                    )
-                                    .toList(),
-                                onChanged: (v) =>
-                                    setS(() => camBrand = v ?? 'generic'),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: InputDecorator(
-                            decoration: const InputDecoration(
-                              labelText: 'Akış',
-                            ),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<String>(
-                                isDense: true,
-                                value: stream,
-                                items: const [
-                                  DropdownMenuItem(
-                                    value: 'main',
-                                    child: Text('Ana Akış (HD)'),
-                                  ),
-                                  DropdownMenuItem(
-                                    value: 'sub',
-                                    child: Text('Alt Akış'),
-                                  ),
-                                ],
-                                onChanged: (v) =>
-                                    setS(() => stream = v ?? 'main'),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: userCtrl,
-                            decoration: const InputDecoration(
-                              labelText: 'Kullanıcı Adı',
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: TextField(
-                            controller: passCtrl,
-                            obscureText: true,
-                            decoration: const InputDecoration(
-                              labelText: 'Şifre',
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    ElevatedButton.icon(
-                      onPressed: testing ? null : runTest,
-                      icon: const Icon(Icons.play_arrow, size: 18),
-                      label: Text(
-                        testing ? 'Bağlanıyor...' : 'Test Et & Önizle',
-                      ),
-                    ),
-                    if (result != null) ...[
-                      const SizedBox(height: 12),
-                      _SnapshotResultBox(result: result!),
-                    ],
-                    if (builtUrl != null) ...[
-                      const SizedBox(height: 10),
-                      Text(
-                        'RTSP: ${_maskUrl(builtUrl!)}',
-                        style: TextStyle(
-                          color: AppColors.textSecondary,
-                          fontSize: 11.5,
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 6,
-                        children: [
-                          OutlinedButton(
-                            onPressed: () {
-                              setState(() => _selectedEntry = builtUrl!);
-                              Navigator.of(ctx).pop();
-                            },
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: AppColors.green,
-                              side: BorderSide(color: AppColors.green),
-                            ),
-                            child: const Text('Giriş Ön Seç'),
-                          ),
-                          OutlinedButton(
-                            onPressed: () {
-                              setState(() => _selectedEntryRear = builtUrl!);
-                              Navigator.of(ctx).pop();
-                            },
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: AppColors.green,
-                              side: BorderSide(color: AppColors.green),
-                            ),
-                            child: const Text('Giriş Arka Seç'),
-                          ),
-                          OutlinedButton(
-                            onPressed: () {
-                              setState(() => _selectedExit = builtUrl!);
-                              Navigator.of(ctx).pop();
-                            },
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: AppColors.blue,
-                              side: BorderSide(color: AppColors.blue),
-                            ),
-                            child: const Text('Çıkış Ön Seç'),
-                          ),
-                          OutlinedButton(
-                            onPressed: () {
-                              setState(() => _selectedExitRear = builtUrl!);
-                              Navigator.of(ctx).pop();
-                            },
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: AppColors.blue,
-                              side: BorderSide(color: AppColors.blue),
-                            ),
-                            child: const Text('Çıkış Arka Seç'),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('Kapat'),
-              ),
-            ],
-          );
+    try {
+      final port = int.tryParse(_portCtrl.text.trim()) ?? 554;
+      final startCh = int.tryParse(_startChCtrl.text.trim()) ?? 1;
+      final endCh = int.tryParse(_endChCtrl.text.trim()) ?? 8;
+
+      final res = await context.read<ParkingProvider>().api.post(
+        '/api/admin/cameras/smart-connect',
+        {
+          'host': host,
+          'port': port.clamp(1, 65535),
+          'username': _userCtrl.text.trim(),
+          'password': _passCtrl.text,
+          'stream': _stream,
+          'brand': _brand,
+          'start_channel': startCh.clamp(1, 64),
+          'end_channel': endCh.clamp(startCh.clamp(1, 64), 64),
+          'raw_rtsp_url': raw,
         },
-      ),
-    );
-    userCtrl.dispose();
-    passCtrl.dispose();
+      );
+      if (!mounted) return;
+      if (res is! Map) {
+        setState(() => _errorText = 'Beklenmeyen sunucu yanıtı.');
+        return;
+      }
+
+      final channels = (res['channels'] is List)
+          ? (res['channels'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : <Map<String, dynamic>>[];
+
+      final isAuthErr = res['auth_error'] == true;
+      final activeCount = (res['active_count'] as num?)?.toInt() ??
+          channels.where((c) => c['ok'] == true).length;
+      final total = (res['total_probed'] as num?)?.toInt() ?? channels.length;
+      final brandLabel = '${res['brand_label'] ?? res['brand'] ?? ''}';
+      final mode = '${res['mode'] ?? ''}';
+
+      setState(() {
+        _channels = channels;
+        _authError = isAuthErr;
+        if (res['ok'] == true) {
+          _infoText =
+              '$brandLabel ($mode) — $activeCount/$total canlı akış bulundu. Kanalları kapılara atayın.';
+          _errorText = null;
+        } else {
+          _errorText = '${res['error'] ?? 'Canlı akış bulunamadı.'}';
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorText = 'Bağlantı hatası: $e';
+        _authError = false;
+      });
+    } finally {
+      if (mounted) setState(() => _connecting = false);
+    }
+  }
+
+  void _assignUrl(String slot, String url) {
+    setState(() {
+      switch (slot) {
+        case 'entry':
+          _entryUrl = _entryUrl == url ? '' : url;
+          break;
+        case 'entry_rear':
+          _entryRearUrl = _entryRearUrl == url ? '' : url;
+          break;
+        case 'exit':
+          _exitUrl = _exitUrl == url ? '' : url;
+          break;
+        case 'exit_rear':
+          _exitRearUrl = _exitRearUrl == url ? '' : url;
+          break;
+        case 'side_left':
+          _sideLeftUrl = _sideLeftUrl == url ? '' : url;
+          break;
+        case 'side_right':
+          _sideRightUrl = _sideRightUrl == url ? '' : url;
+          break;
+      }
+    });
+  }
+
+  void _emitApply({required bool saveImmediately}) {
+    widget.onApply({
+      'entry': _entryUrl,
+      'entry_rear': _entryRearUrl,
+      'exit': _exitUrl,
+      'exit_rear': _exitRearUrl,
+      'side_left': _sideLeftUrl,
+      'side_right': _sideRightUrl,
+      'save_immediately': saveImmediately ? '1' : '0',
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Başlık
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            decoration: BoxDecoration(
-              color: AppColors.surfaceAlt,
-              borderRadius: BorderRadius.vertical(top: Radius.circular(10)),
-              border: Border(bottom: BorderSide(color: AppColors.border)),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.videocam_outlined, color: AppColors.blue, size: 19),
-                const SizedBox(width: 8),
-                const Expanded(
-                  child: Text(
-                    'NVR & PoE Kamera Kurulum Sihirbazı',
-                    style: TextStyle(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w800,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Ayarlara Dön',
-                  visualDensity: VisualDensity.compact,
-                  icon: const Icon(Icons.close),
-                  onPressed: widget.onCancel,
-                ),
-              ],
-            ),
-          ),
-          TabBar(
-            controller: _tabs,
-            tabs: const [
-              Tab(text: 'NVR Kanal Kurulumu'),
-              Tab(text: 'Switch & Ağ Keşfi (ONVIF / 554)'),
-            ],
-          ),
-          Expanded(
-            child: TabBarView(
-              controller: _tabs,
-              children: [_buildNvrTab(), _buildDiscoverTab()],
-            ),
-          ),
-          const Divider(),
+    final visibleChannels = _showEmptyChannels
+        ? _channels
+        : _channels.where((c) => c['ok'] == true).toList();
+    final emptyCount = _channels.where((c) => c['ok'] != true).length;
 
-          // Alt Seçim Özeti & Aktarım Çubuğu
-          Container(
-            color: AppColors.surfaceAlt,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Giriş Ön: ${_selectedEntry.isEmpty ? '-' : _maskUrl(_selectedEntry)}  •  Giriş Arka: ${_selectedEntryRear.isEmpty ? '-' : _maskUrl(_selectedEntryRear)}',
-                  style: TextStyle(
-                    color: AppColors.green,
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
-                  ),
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'Çıkış Ön: ${_selectedExit.isEmpty ? '-' : _maskUrl(_selectedExit)}  •  Çıkış Arka: ${_selectedExitRear.isEmpty ? '-' : _maskUrl(_selectedExitRear)}',
-                  style: TextStyle(
-                    color: AppColors.blue,
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
-                  ),
-                  overflow: TextOverflow.ellipsis,
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    TextButton(
-                      onPressed: widget.onCancel,
-                      child: const Text('İptal'),
-                    ),
-                    const SizedBox(width: 8),
-                    ElevatedButton.icon(
-                      onPressed: () => widget.onApply({
-                        'entry': _selectedEntry,
-                        'entry_rear': _selectedEntryRear,
-                        'exit': _selectedExit,
-                        'exit_rear': _selectedExitRear,
-                      }),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.green,
-                        foregroundColor: const Color(0xFF041B0B),
-                      ),
-                      icon: const Icon(Icons.check, size: 17),
-                      label: const Text('Seçimleri Ayarlara Aktar'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ],
+    return Material(
+      color: AppColors.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: AppColors.border),
       ),
-    );
-  }
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+        // Üst başlık
+        Row(
+          children: [
+            Icon(Icons.auto_fix_high_rounded,
+                color: AppColors.blue, size: 22),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Akıllı Kamera & NVR Kurulum Sihirbazı',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                  ),
+                  Text(
+                    'IP, kullanıcı adı ve şifreyi girin; cihaz markası ve canlı kanallar otomatik algılansın.',
+                    style:
+                        TextStyle(fontSize: 12, color: AppColors.textSecondary),
+                  ),
+                ],
+              ),
+            ),
+            TextButton.icon(
+              onPressed: widget.onCancel,
+              icon: const Icon(Icons.arrow_back_rounded, size: 16),
+              label: const Text('Ayarlara Dön'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
 
-  Widget _buildNvrTab() {
-    return Padding(
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
+        // Ana bağlantı formu
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: AppColors.surfaceAlt.withValues(alpha: 0.55),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                flex: 3,
-                child: InputDecorator(
-                  decoration: const InputDecoration(labelText: 'NVR Markası'),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      isDense: true,
-                      isExpanded: true,
-                      value: _brand,
-                      items: _brands
-                          .map(
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 200,
+                    child: TextField(
+                      controller: _hostCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Kamera / NVR IP Adresi',
+                        hintText: '192.168.1.64',
+                        isDense: true,
+                        prefixIcon: Icon(Icons.lan_outlined, size: 18),
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 140,
+                    child: TextField(
+                      controller: _userCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Kullanıcı Adı',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 170,
+                    child: TextField(
+                      controller: _passCtrl,
+                      obscureText: _obscurePass,
+                      decoration: InputDecoration(
+                        labelText: 'Şifre',
+                        isDense: true,
+                        suffixIcon: IconButton(
+                          icon: Icon(
+                            _obscurePass
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                            size: 18,
+                          ),
+                          onPressed: () =>
+                              setState(() => _obscurePass = !_obscurePass),
+                        ),
+                      ),
+                    ),
+                  ),
+                  ElevatedButton.icon(
+                    onPressed: _connecting ? null : _smartConnect,
+                    icon: _connecting
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.search_rounded, size: 18),
+                    label: Text(
+                        _connecting ? 'Taranıyor...' : 'Kameraları Bul'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _discovering ? null : _discoverNetwork,
+                    icon: _discovering
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.radar_rounded, size: 18),
+                    label: Text(_discovering ? 'Ağ Taranıyor...' : 'Ağı Tara'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () =>
+                        setState(() => _showAdvanced = !_showAdvanced),
+                    icon: Icon(
+                      _showAdvanced
+                          ? Icons.expand_less_rounded
+                          : Icons.tune_rounded,
+                      size: 16,
+                    ),
+                    label: Text(_showAdvanced
+                        ? 'Gelişmişi Gizle'
+                        : 'Gelişmiş Seçenekler'),
+                  ),
+                ],
+              ),
+
+              // Bulunan cihaz çipleri
+              if (_devices.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(
+                  'Ağda Bulunan Cihazlar (Seçmek için tıklayın):',
+                  style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.textSecondary),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: _devices.map((d) {
+                    final ip = '${d['ip'] ?? ''}';
+                    final label = '${d['brand_label'] ?? d['device_type'] ?? ''}';
+                    final selected = _hostCtrl.text.trim() == ip;
+                    return ActionChip(
+                      avatar: Icon(
+                        d['device_type'] == 'NVR'
+                            ? Icons.dns_outlined
+                            : Icons.videocam_outlined,
+                        size: 15,
+                        color: selected
+                            ? AppColors.blue
+                            : AppColors.textSecondary,
+                      ),
+                      label: Text('$ip • $label',
+                          style: const TextStyle(fontSize: 11.5)),
+                      backgroundColor: selected
+                          ? AppColors.blue.withValues(alpha: 0.14)
+                          : null,
+                      onPressed: () {
+                        setState(() {
+                          _hostCtrl.text = ip;
+                        });
+                      },
+                    );
+                  }).toList(),
+                ),
+              ],
+
+              // Açılır gelişmiş seçenekler
+              if (_showAdvanced) ...[
+                const SizedBox(height: 12),
+                const Divider(height: 1),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    SizedBox(
+                      width: 245,
+                      child: DropdownButtonFormField<String>(
+                        initialValue: _brand,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Marka / Protokol',
+                          isDense: true,
+                        ),
+                        items: [
+                          const DropdownMenuItem(
+                            value: 'auto',
+                            child: Text(
+                              'Otomatik Algıla (Önerilen)',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          ..._brands.map(
                             (b) => DropdownMenuItem(
                               value: '${b['id']}',
                               child: Text(
@@ -608,641 +533,420 @@ class _CameraWizardDialogState extends State<CameraWizardDialog>
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ),
-                          )
-                          .toList(),
-                      onChanged: (v) =>
-                          setState(() => _brand = v ?? 'hikvision'),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 3,
-                child: TextField(
-                  controller: _nvrHost,
-                  decoration: const InputDecoration(
-                    labelText: 'NVR IP Adresi',
-                    hintText: '192.168.1.150',
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              SizedBox(
-                width: 78,
-                child: TextField(
-                  controller: _nvrPort,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'Port'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                flex: 2,
-                child: TextField(
-                  controller: _nvrUser,
-                  decoration: const InputDecoration(labelText: 'Kullanıcı Adı'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 2,
-                child: TextField(
-                  controller: _nvrPass,
-                  obscureText: _hidePass,
-                  decoration: InputDecoration(
-                    labelText: 'NVR Şifresi',
-                    suffixIcon: IconButton(
-                      icon: Icon(
-                        _hidePass ? Icons.visibility : Icons.visibility_off,
-                        size: 17,
+                          ),
+                        ],
+                        onChanged: (v) =>
+                            setState(() => _brand = v ?? 'auto'),
                       ),
-                      onPressed: () => setState(() => _hidePass = !_hidePass),
                     ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 2,
-                child: InputDecorator(
-                  decoration: const InputDecoration(labelText: 'Akış Kalitesi'),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      isDense: true,
-                      isExpanded: true,
-                      value: _stream,
-                      items: const [
-                        DropdownMenuItem(
-                          value: 'main',
-                          child: Text('Ana Akış (HD)'),
+                    SizedBox(
+                      width: 90,
+                      child: TextField(
+                        controller: _portCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'RTSP Port',
+                          isDense: true,
                         ),
-                        DropdownMenuItem(value: 'sub', child: Text('Alt Akış')),
-                      ],
-                      onChanged: (v) => setState(() => _stream = v ?? 'main'),
+                      ),
                     ),
-                  ),
+                    SizedBox(
+                      width: 170,
+                      child: DropdownButtonFormField<String>(
+                        initialValue: _stream,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Akış Kalitesi',
+                          isDense: true,
+                        ),
+                        items: const [
+                          DropdownMenuItem(
+                              value: 'main',
+                              child: Text('Ana Akış (HD)',
+                                  overflow: TextOverflow.ellipsis)),
+                          DropdownMenuItem(
+                              value: 'sub',
+                              child: Text('Alt Akış (Hızlı)',
+                                  overflow: TextOverflow.ellipsis)),
+                        ],
+                        onChanged: (v) =>
+                            setState(() => _stream = v ?? 'main'),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 90,
+                      child: TextField(
+                        controller: _startChCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Baş. Kanal',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 90,
+                      child: TextField(
+                        controller: _endChCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Bitiş Kanal',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 160,
+                      child: TextField(
+                        controller: _subnetCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Ağ Alt Ağı (/24)',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 360,
+                      child: TextField(
+                        controller: _rawRtspCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Özel Ham RTSP URL (İsteğe bağlı)',
+                          hintText: 'rtsp://admin:sifre@192.168.1.64:554/stream1',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ),
+              ],
             ],
           ),
+        ),
+
+        // Teşhis / 401 uyarısı
+        if (_errorText != null || _infoText != null) ...[
           const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              SizedBox(
-                width: 90,
-                child: TextField(
-                  controller: _startCh,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'Baş. Kanal'),
-                ),
-              ),
-              SizedBox(
-                width: 90,
-                child: TextField(
-                  controller: _endCh,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'Bit. Kanal'),
-                ),
-              ),
-              ElevatedButton.icon(
-                onPressed: _probing ? null : _probeNvr,
-                icon: const Icon(Icons.grid_view_rounded, size: 17),
-                label: Text(_probing ? 'Taranıyor...' : 'Kanalları Tara'),
-              ),
-              OutlinedButton(
-                onPressed: _probing ? null : _testSingleNvrChannel,
-                child: const Text('Tek Kanal Test'),
-              ),
-            ],
-          ),
-          if (_nvrError != null) ...[
-            const SizedBox(height: 8),
-            Text(
-              _nvrError!,
-              style: TextStyle(
-                color: AppColors.red,
-                fontWeight: FontWeight.w700,
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: (_errorText != null
+                      ? (_authError ? AppColors.red : AppColors.amber)
+                      : AppColors.green)
+                  .withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: (_errorText != null
+                        ? (_authError ? AppColors.red : AppColors.amber)
+                        : AppColors.green)
+                    .withValues(alpha: 0.4),
               ),
             ),
-          ],
-          const SizedBox(height: 10),
-          Expanded(
-            child: _probing
-                ? Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        CircularProgressIndicator(),
-                        SizedBox(height: 10),
-                        Text(
-                          'NVR kanalları RTSP-over-TCP ile kontrol ediliyor...',
-                          style: TextStyle(color: AppColors.textSecondary),
-                        ),
-                      ],
-                    ),
-                  )
-                : _probeResults.isEmpty
-                ? Container(
-                    alignment: Alignment.center,
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: AppColors.bg,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: AppColors.border),
-                    ),
-                    child: Text(
-                      'NVR bilgilerini girip "Kanalları Tara" butonuna basın.\n'
-                      'Aktif kanalların canlı önizlemeleri burada listelenir; Giriş/Çıkış olarak atayabilirsiniz.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: AppColors.textSecondary,
-                        fontSize: 12.5,
-                      ),
-                    ),
-                  )
-                : LayoutBuilder(
-                    builder: (_, box) => GridView.builder(
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: box.maxWidth >= 680 ? 3 : 2,
-                        crossAxisSpacing: 8,
-                        mainAxisSpacing: 8,
-                        childAspectRatio: 1.05,
-                      ),
-                      itemCount: _probeResults.length,
-                      itemBuilder: (_, i) {
-                        final item = _probeResults[i];
-                        final ch = item['channel'];
-                        final ok = item['ok'] == true;
-                        final url = '${item['rtsp_url']}';
-                        final isEntry = _selectedEntry == url;
-                        final isEntryRear = _selectedEntryRear == url;
-                        final isExit = _selectedExit == url;
-                        final isExitRear = _selectedExitRear == url;
-                        final b64 = item['snapshot_base64'] as String?;
-                        final Uint8List? bytes = (b64 != null && b64.isNotEmpty)
-                            ? base64Decode(b64)
-                            : null;
-
-                        return Container(
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: AppColors.surfaceAlt,
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(
-                              color: (isEntry || isEntryRear)
-                                  ? AppColors.green
-                                  : ((isExit || isExitRear)
-                                        ? AppColors.blue
-                                        : AppColors.border),
-                              width:
-                                  (isEntry ||
-                                      isEntryRear ||
-                                      isExit ||
-                                      isExitRear)
-                                  ? 2
-                                  : 1,
-                            ),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Row(
-                                children: [
-                                  Text(
-                                    'Kanal $ch',
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w800,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                  const Spacer(),
-                                  Text(
-                                    ok
-                                        ? '${item['width']}x${item['height']} • ${item['latency_ms']}ms'
-                                        : 'Bağlantı Yok',
-                                    style: TextStyle(
-                                      fontSize: 10,
-                                      color: ok
-                                          ? AppColors.green
-                                          : AppColors.textSecondary,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 6),
-                              Expanded(
-                                child: Container(
-                                  decoration: BoxDecoration(
-                                    color: AppColors.bg,
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  clipBehavior: Clip.antiAlias,
-                                  child: bytes != null
-                                      ? Image.memory(bytes, fit: BoxFit.cover)
-                                      : Center(
-                                          child: Padding(
-                                            padding: const EdgeInsets.all(6),
-                                            child: Text(
-                                              '${item['error'] ?? 'Sinyal yok'}',
-                                              textAlign: TextAlign.center,
-                                              maxLines: 3,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                color: AppColors.textSecondary,
-                                                fontSize: 10.5,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                ),
-                              ),
-                              const SizedBox(height: 6),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: SizedBox(
-                                      height: 26,
-                                      child: OutlinedButton(
-                                        onPressed: () => setState(
-                                          () => _selectedEntry = url,
-                                        ),
-                                        style: OutlinedButton.styleFrom(
-                                          padding: EdgeInsets.zero,
-                                          backgroundColor: isEntry
-                                              ? AppColors.green.withValues(
-                                                  alpha: 0.2,
-                                                )
-                                              : null,
-                                          foregroundColor: AppColors.green,
-                                          side: BorderSide(
-                                            color: AppColors.green,
-                                          ),
-                                        ),
-                                        child: const Text(
-                                          'G.Ön',
-                                          style: TextStyle(fontSize: 10.5),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Expanded(
-                                    child: SizedBox(
-                                      height: 26,
-                                      child: OutlinedButton(
-                                        onPressed: () => setState(
-                                          () => _selectedEntryRear = url,
-                                        ),
-                                        style: OutlinedButton.styleFrom(
-                                          padding: EdgeInsets.zero,
-                                          backgroundColor: isEntryRear
-                                              ? AppColors.green.withValues(
-                                                  alpha: 0.2,
-                                                )
-                                              : null,
-                                          foregroundColor: AppColors.green,
-                                          side: BorderSide(
-                                            color: AppColors.green,
-                                          ),
-                                        ),
-                                        child: const Text(
-                                          'G.Arka',
-                                          style: TextStyle(fontSize: 10.5),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Expanded(
-                                    child: SizedBox(
-                                      height: 26,
-                                      child: OutlinedButton(
-                                        onPressed: () =>
-                                            setState(() => _selectedExit = url),
-                                        style: OutlinedButton.styleFrom(
-                                          padding: EdgeInsets.zero,
-                                          backgroundColor: isExit
-                                              ? AppColors.blue.withValues(
-                                                  alpha: 0.2,
-                                                )
-                                              : null,
-                                          foregroundColor: AppColors.blue,
-                                          side: BorderSide(
-                                            color: AppColors.blue,
-                                          ),
-                                        ),
-                                        child: const Text(
-                                          'Ç.Ön',
-                                          style: TextStyle(fontSize: 10.5),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Expanded(
-                                    child: SizedBox(
-                                      height: 26,
-                                      child: OutlinedButton(
-                                        onPressed: () => setState(
-                                          () => _selectedExitRear = url,
-                                        ),
-                                        style: OutlinedButton.styleFrom(
-                                          padding: EdgeInsets.zero,
-                                          backgroundColor: isExitRear
-                                              ? AppColors.blue.withValues(
-                                                  alpha: 0.2,
-                                                )
-                                              : null,
-                                          foregroundColor: AppColors.blue,
-                                          side: BorderSide(
-                                            color: AppColors.blue,
-                                          ),
-                                        ),
-                                        child: const Text(
-                                          'Ç.Arka',
-                                          style: TextStyle(fontSize: 10.5),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        );
-                      },
+            child: Row(
+              children: [
+                Icon(
+                  _authError
+                      ? Icons.lock_outline_rounded
+                      : (_errorText != null
+                          ? Icons.warning_amber_rounded
+                          : Icons.check_circle_outline_rounded),
+                  size: 18,
+                  color: _errorText != null
+                      ? (_authError ? AppColors.red : AppColors.amber)
+                      : AppColors.green,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _errorText ?? _infoText ?? '',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: _errorText != null
+                          ? (_authError ? AppColors.red : AppColors.amber)
+                          : AppColors.green,
                     ),
                   ),
+                ),
+              ],
+            ),
           ),
         ],
+
+        // Kanal listesi başlığı + boş kanal anahtarı
+        if (_channels.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Text(
+                'Bulunan Kanallar (${visibleChannels.length} gösteriliyor)',
+                style: const TextStyle(
+                    fontSize: 12.5, fontWeight: FontWeight.w700),
+              ),
+              const Spacer(),
+              if (emptyCount > 0)
+                Row(
+                  children: [
+                    Text(
+                      'Boş kanalları göster ($emptyCount)',
+                      style: TextStyle(
+                          fontSize: 12, color: AppColors.textSecondary),
+                    ),
+                    Switch(
+                      value: _showEmptyChannels,
+                      onChanged: (v) =>
+                          setState(() => _showEmptyChannels = v),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ],
+
+        const SizedBox(height: 6),
+
+        // Kanal ızgarası
+        Expanded(
+          child: _channels.isEmpty
+              ? Center(
+                  child: Text(
+                    'Kamera veya NVR IP bilgilerini girip "Kameraları Bul" butonuna tıklayın.',
+                    style: TextStyle(
+                        fontSize: 13, color: AppColors.textSecondary),
+                  ),
+                )
+              : visibleChannels.isEmpty
+                  ? Center(
+                      child: Text(
+                        'Aktif canlı kanal bulunamadı. Detay için "Boş kanalları göster" seçeneğini açabilirsiniz.',
+                        style: TextStyle(
+                            fontSize: 12.5, color: AppColors.textSecondary),
+                      ),
+                    )
+                  : GridView.builder(
+                      gridDelegate:
+                          const SliverGridDelegateWithMaxCrossAxisExtent(
+                        maxCrossAxisExtent: 340,
+                        mainAxisExtent: 258,
+                        crossAxisSpacing: 10,
+                        mainAxisSpacing: 10,
+                      ),
+                      itemCount: visibleChannels.length,
+                      itemBuilder: (ctx, idx) {
+                        final ch = visibleChannels[idx];
+                        return _buildChannelCard(ch);
+                      },
+                    ),
+        ),
+
+        // Alt atama özeti & aksiyonlar
+        const Divider(height: 16),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            _slotSummaryBadge('G.Ön', _entryUrl, AppColors.green,
+                () => setState(() => _entryUrl = '')),
+            _slotSummaryBadge('G.Arka', _entryRearUrl, AppColors.green,
+                () => setState(() => _entryRearUrl = '')),
+            _slotSummaryBadge('Ç.Ön', _exitUrl, AppColors.blue,
+                () => setState(() => _exitUrl = '')),
+            _slotSummaryBadge('Ç.Arka', _exitRearUrl, AppColors.blue,
+                () => setState(() => _exitRearUrl = '')),
+            _slotSummaryBadge('Sol Yan', _sideLeftUrl, AppColors.purple,
+                () => setState(() => _sideLeftUrl = '')),
+            _slotSummaryBadge('Sağ Yan', _sideRightUrl, AppColors.purple,
+                () => setState(() => _sideRightUrl = '')),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            OutlinedButton(
+              onPressed: widget.onCancel,
+              child: const Text('İptal'),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: () => _emitApply(saveImmediately: false),
+              icon: const Icon(Icons.playlist_add_check_rounded, size: 18),
+              label: const Text('Ayarlara Aktar'),
+            ),
+            const SizedBox(width: 8),
+            ElevatedButton.icon(
+              onPressed: () => _emitApply(saveImmediately: true),
+              icon: const Icon(Icons.save_rounded, size: 18),
+              label: const Text('Aktar ve Hemen Kaydet'),
+            ),
+          ],
+        ),
+          ],
+        ),
       ),
     );
   }
 
-  Widget _buildDiscoverTab() {
-    return Padding(
-      padding: const EdgeInsets.all(12),
+  Widget _buildChannelCard(Map<String, dynamic> ch) {
+    final ok = ch['ok'] == true;
+    final url = '${ch['rtsp_url'] ?? ''}';
+    final chNo = ch['channel'] ?? '-';
+    final resStr = ok ? '${ch['width']}x${ch['height']} • ${ch['latency_ms']}ms' : 'Çevrimdışı';
+    Uint8List? bytes;
+    if (ok && ch['snapshot_base64'] is String && (ch['snapshot_base64'] as String).isNotEmpty) {
+      try {
+        bytes = base64Decode(ch['snapshot_base64'] as String);
+      } catch (_) {}
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: ok ? AppColors.border : AppColors.red.withValues(alpha: 0.35),
+        ),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          InputDecorator(
-            decoration: const InputDecoration(labelText: 'Keşif Yöntemi'),
-            child: DropdownButtonHideUnderline(
-              child: DropdownButton<String>(
-                isDense: true,
-                isExpanded: true,
-                value: _discoverMode,
-                items: const [
-                  DropdownMenuItem(
-                    value: 'ALL',
-                    child: Text('Tümü (ONVIF + Switch Port 554)'),
-                  ),
-                  DropdownMenuItem(
-                    value: 'ONVIF',
-                    child: Text('Sadece ONVIF (Hızlı)'),
-                  ),
-                  DropdownMenuItem(
-                    value: 'SUBNET',
-                    child: Text('Doğrudan Switch Alt Ağ Taraması (Port 554)'),
-                  ),
-                ],
-                onChanged: (v) => setState(() => _discoverMode = v ?? 'ALL'),
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
           Row(
             children: [
-              Expanded(
-                child: TextField(
-                  controller: _subnetCtrl,
-                  enabled: _discoverMode != 'ONVIF',
-                  decoration: const InputDecoration(
-                    labelText: 'Alt Ağ (CIDR)',
-                    hintText: '192.168.1.0/24',
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: (ok ? AppColors.green : AppColors.textSecondary)
+                      .withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  'Kanal $chNo',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    color: ok ? AppColors.green : AppColors.textSecondary,
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
-              ElevatedButton.icon(
-                onPressed: _discovering ? null : _discoverNetwork,
-                icon: const Icon(Icons.radar, size: 18),
-                label: Text(_discovering ? 'Taranıyor...' : 'Ağı Tara'),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  resStr,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      fontSize: 11, color: AppColors.textSecondary),
+                ),
               ),
             ],
           ),
-          if (_discoverError != null) ...[
-            const SizedBox(height: 8),
-            Text(
-              _discoverError!,
-              style: TextStyle(
-                color: AppColors.red,
-                fontWeight: FontWeight.w700,
+          const SizedBox(height: 6),
+          Expanded(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                color: Colors.black,
+                child: bytes != null
+                    ? Image.memory(bytes, fit: BoxFit.cover)
+                    : Center(
+                        child: Text(
+                          ok
+                              ? 'Önizleme hazır'
+                              : '${ch['error'] ?? 'Sinyal yok'}',
+                          textAlign: TextAlign.center,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 11, color: Colors.white60),
+                        ),
+                      ),
               ),
             ),
-          ],
-          const SizedBox(height: 10),
-          Expanded(
-            child: _discovering
-                ? Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        CircularProgressIndicator(),
-                        SizedBox(height: 10),
-                        Text(
-                          'Yerel ağdaki NVR ve PoE kameralar taranıyor...',
-                          style: TextStyle(color: AppColors.textSecondary),
-                        ),
-                      ],
-                    ),
-                  )
-                : _devices.isEmpty
-                ? Container(
-                    alignment: Alignment.center,
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: AppColors.bg,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: AppColors.border),
-                    ),
-                    child: Text(
-                      'Yerel ağınızdaki NVR cihazlarını ve doğrudan PoE switch\'e bağlı kameraları bulmak için "Ağı Tara"ya basın.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: AppColors.textSecondary,
-                        fontSize: 12.5,
-                      ),
-                    ),
-                  )
-                : ListView.separated(
-                    itemCount: _devices.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 8),
-                    itemBuilder: (_, i) {
-                      final d = _devices[i];
-                      final type = '${d['device_type'] ?? 'RTSP_DEVICE'}';
-                      final ports = ((d['open_ports'] as List?) ?? []).join(
-                        ', ',
-                      );
-                      final isNvr = type == 'NVR';
-
-                      return Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: AppColors.surfaceAlt,
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: AppColors.border),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Row(
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 3,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color:
-                                        (isNvr
-                                                ? AppColors.purple
-                                                : AppColors.blue)
-                                            .withValues(alpha: 0.16),
-                                    borderRadius: BorderRadius.circular(6),
-                                    border: Border.all(
-                                      color: isNvr
-                                          ? AppColors.purple
-                                          : AppColors.blue,
-                                    ),
-                                  ),
-                                  child: Text(
-                                    type == 'CAMERA' ? 'KAMERA' : type,
-                                    style: TextStyle(
-                                      color: isNvr
-                                          ? AppColors.purple
-                                          : AppColors.blue,
-                                      fontWeight: FontWeight.w800,
-                                      fontSize: 10.5,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    '${d['ip']}  •  ${d['name']}',
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w800,
-                                      fontSize: 13,
-                                    ),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              'Marka: ${d['brand_label']}  •  Portlar: $ports  •  ${d['discovery']}',
-                              style: TextStyle(
-                                color: AppColors.textSecondary,
-                                fontSize: 11.5,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 6,
-                              children: [
-                                OutlinedButton(
-                                  onPressed: () {
-                                    final hint =
-                                        '${d['brand_hint'] ?? 'hikvision'}';
-                                    setState(() {
-                                      _nvrHost.text = '${d['ip']}';
-                                      if (_brands.any((b) => b['id'] == hint)) {
-                                        _brand = hint;
-                                      }
-                                    });
-                                    _tabs.animateTo(0);
-                                  },
-                                  child: const Text('NVR Olarak Kullan'),
-                                ),
-                                ElevatedButton(
-                                  onPressed: () => _connectDirectCamera(d),
-                                  child: const Text('Doğrudan Kamera Bağla'),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            children: [
+              _assignChip('G.Ön', url, _entryUrl == url, AppColors.green,
+                  () => _assignUrl('entry', url)),
+              _assignChip('G.Arka', url, _entryRearUrl == url,
+                  AppColors.green, () => _assignUrl('entry_rear', url)),
+              _assignChip('Ç.Ön', url, _exitUrl == url, AppColors.blue,
+                  () => _assignUrl('exit', url)),
+              _assignChip('Ç.Arka', url, _exitRearUrl == url,
+                  AppColors.blue, () => _assignUrl('exit_rear', url)),
+              _assignChip('Sol Yan', url, _sideLeftUrl == url, AppColors.purple,
+                  () => _assignUrl('side_left', url)),
+              _assignChip('Sağ Yan', url, _sideRightUrl == url, AppColors.purple,
+                  () => _assignUrl('side_right', url)),
+            ],
           ),
         ],
       ),
     );
   }
 
-  String _maskUrl(String url) {
-    final masked = url.replaceAllMapped(
-      RegExp(r'(rtsp://[^:/@]+:)[^@]+(@)', caseSensitive: false),
-      (m) => '${m[1]}***${m[2]}',
-    );
-    return masked.replaceAllMapped(
-      RegExp(r'(password=)[^&\s]+', caseSensitive: false),
-      (m) => '${m[1]}***',
+  Widget _assignChip(
+    String label,
+    String url,
+    bool active,
+    Color color,
+    VoidCallback onTap,
+  ) {
+    return InkWell(
+      onTap: url.isEmpty ? null : onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        decoration: BoxDecoration(
+          color: active ? color : AppColors.surfaceAlt,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: active ? color : AppColors.border),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 10.5,
+            fontWeight: FontWeight.w700,
+            color: active ? Colors.white : AppColors.textSecondary,
+          ),
+        ),
+      ),
     );
   }
-}
 
-class _SnapshotResultBox extends StatelessWidget {
-  final Map<String, dynamic> result;
-  const _SnapshotResultBox({required this.result});
-
-  @override
-  Widget build(BuildContext context) {
-    final ok = result['ok'] == true;
-    final b64 = result['snapshot_base64'] as String?;
-    final bytes = (b64 != null && b64.isNotEmpty) ? base64Decode(b64) : null;
-
+  Widget _slotSummaryBadge(
+    String title,
+    String url,
+    Color color,
+    VoidCallback onClear,
+  ) {
+    final assigned = url.trim().isNotEmpty;
     return Container(
-      padding: const EdgeInsets.all(10),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
-        color: AppColors.bg,
+        color: assigned
+            ? color.withValues(alpha: 0.12)
+            : AppColors.surfaceAlt.withValues(alpha: 0.5),
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: ok ? AppColors.green : AppColors.red),
+        border: Border.all(
+          color: assigned ? color.withValues(alpha: 0.45) : AppColors.border,
+        ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            ok
-                ? 'Bağlandı • ${result['width']}x${result['height']} • ${result['latency_ms']}ms'
-                : 'Hata: ${result['error']}',
+            '$title: ${assigned ? 'Atandı' : 'Boş'}',
             style: TextStyle(
-              color: ok ? AppColors.green : AppColors.red,
+              fontSize: 11,
               fontWeight: FontWeight.w700,
-              fontSize: 12.5,
+              color: assigned ? color : AppColors.textSecondary,
             ),
           ),
-          if (bytes != null) ...[
-            const SizedBox(height: 8),
-            SizedBox(
-              height: 170,
-              width: double.infinity,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(6),
-                child: Image.memory(bytes, fit: BoxFit.contain),
-              ),
+          if (assigned) ...[
+            const SizedBox(width: 4),
+            InkWell(
+              onTap: onClear,
+              child: Icon(Icons.close, size: 13, color: color),
             ),
           ],
         ],

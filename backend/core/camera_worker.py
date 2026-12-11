@@ -73,14 +73,38 @@ def resolve_source(gate: str, value: str) -> tuple[str, object]:
     return "missing", v
 
 
+def _open_video_capture(target, timeout_ms: int = 5000):
+    if isinstance(target, int):
+        return cv2.VideoCapture(target, cv2.CAP_DSHOW)
+    if isinstance(target, str) and target.lower().startswith("rtsp"):
+        params: list[int] = []
+        for prop in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+            if hasattr(cv2, prop):
+                params.extend([int(getattr(cv2, prop)), int(timeout_ms)])
+        try:
+            cap = cv2.VideoCapture(target, cv2.CAP_FFMPEG, params) if params else cv2.VideoCapture(target, cv2.CAP_FFMPEG)
+        except Exception:  # noqa: BLE001
+            cap = cv2.VideoCapture(target, cv2.CAP_FFMPEG)
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            for prop in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+                if hasattr(cv2, prop):
+                    cap.set(getattr(cv2, prop), int(timeout_ms))
+        except Exception:  # noqa: BLE001
+            pass
+        return cap
+    return cv2.VideoCapture(str(target))
+
+
 class CameraWorker:
     def __init__(self, gate: str, source: str, anpr: ANPREngine, on_plate: PlateCallback,
-                 lpr_enabled: Callable[[], bool]) -> None:
+                 lpr_enabled: Callable[[], bool], snapshot_only: bool = False) -> None:
         self.gate = gate
         self.source = source
         self.anpr = anpr
         self.on_plate = on_plate
         self.lpr_enabled = lpr_enabled
+        self.snapshot_only = bool(snapshot_only)
         self._stop = threading.Event()
         self._frame_lock = threading.Lock()
         self._frame = None
@@ -90,6 +114,7 @@ class CameraWorker:
         self._votes: deque[str] = deque(maxlen=config.PLATE_VOTE_WINDOW)
         self._reads: dict[str, PlateRead] = {}
         self._last_emitted: tuple[str, float] | None = None
+        self._last_read_attempt_at: str | None = None
         self.connected = False
         self.fps = 0.0
         self.frame_width = 0
@@ -97,6 +122,8 @@ class CameraWorker:
         self.last_error = ""
         self.last_plate: dict | None = None
         self.kind, self.target = resolve_source(gate, source)
+        self._reader_thread: threading.Thread | None = None
+        self._proc_thread: threading.Thread | None = None
         self._threads: list[threading.Thread] = []
 
     # ---------------------------------------------------------------- control
@@ -104,23 +131,33 @@ class CameraWorker:
         if self.kind == "disabled" or cv2 is None:
             self.last_error = "Kamera devre dışı" if cv2 is not None else "OpenCV kurulu değil"
             return
-        self._threads = [
-            threading.Thread(target=self._reader_loop, name=f"cam-read-{self.gate}", daemon=True),
-            threading.Thread(target=self._process_loop, name=f"cam-proc-{self.gate}", daemon=True),
-        ]
+        self._reader_thread = threading.Thread(target=self._reader_loop, name=f"cam-read-{self.gate}", daemon=True)
+        self._threads = [self._reader_thread]
+        if not self.snapshot_only:
+            self._proc_thread = threading.Thread(target=self._process_loop, name=f"cam-proc-{self.gate}", daemon=True)
+            self._threads.append(self._proc_thread)
         for t in self._threads:
             t.start()
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
         self._stop.set()
-        for t in self._threads:
-            t.join(timeout=3)
+
+    def join(self, timeout: float = 4.0) -> None:
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        for t in list(self._threads):
+            rem = max(0.05, deadline - time.monotonic())
+            t.join(timeout=rem)
+
+    def stop(self) -> None:
+        self.request_stop()
+        self.join(timeout=3.0)
 
     def status(self) -> dict:
         return {
             "gate": self.gate,
             "source": self.source,
             "source_type": self.kind,
+            "snapshot_only": self.snapshot_only,
             "connected": self.connected,
             "fps": round(self.fps, 1),
             "last_error": self.last_error,
@@ -128,6 +165,8 @@ class CameraWorker:
             "has_frame": self._frame is not None,
             "width": self.frame_width,
             "height": self.frame_height,
+            "processor_alive": bool(self._proc_thread is not None and self._proc_thread.is_alive()),
+            "last_read_attempt_at": self._last_read_attempt_at,
         }
 
     # ---------------------------------------------------------------- frames
@@ -185,16 +224,7 @@ class CameraWorker:
                 self._sleep(3)
 
     def _read_capture(self, target, loop_file: bool) -> None:
-        if isinstance(target, int):
-            cap = cv2.VideoCapture(target, cv2.CAP_DSHOW)
-        elif isinstance(target, str) and target.lower().startswith("rtsp"):
-            cap = cv2.VideoCapture(target, cv2.CAP_FFMPEG)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            for prop in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
-                if hasattr(cv2, prop):
-                    cap.set(getattr(cv2, prop), 5000)
-        else:
-            cap = cv2.VideoCapture(str(target))
+        cap = _open_video_capture(target, timeout_ms=4000)
         if not cap.isOpened():
             self.connected = False
             self.last_error = f"Kaynak açılamadı: {_mask_url(target)}"
@@ -278,69 +308,121 @@ class CameraWorker:
         finally:
             cap.release()
 
+    def _invoke_on_plate(self, best: PlateRead, frame, ignore_cooldown: bool = False) -> None:
+        if ignore_cooldown:
+            try:
+                self.on_plate(self.gate, best, frame, ignore_cooldown=True)  # type: ignore[call-arg]
+                return
+            except TypeError:
+                pass
+        self.on_plate(self.gate, best, frame)
+
+    def trigger_read_now(self) -> dict:
+        if self.snapshot_only:
+            return {"ok": False, "plate": None, "message": "Yan delil kamerasında plaka okuma kapalı."}
+        if not self.anpr.ocr_available:
+            return {"ok": False, "plate": None, "message": "OCR motoru hazır değil."}
+        frame = self.latest_frame()
+        if frame is None:
+            return {"ok": False, "plate": None, "message": "Kameradan henüz görüntü alınamadı."}
+        self._last_read_attempt_at = datetime.now().isoformat(timespec="seconds")
+        read = self.anpr.read(frame)
+        if read is None:
+            return {"ok": False, "plate": None, "message": "Mevcut görüntüde plaka okunamadı."}
+        self.last_plate = {
+            "plate": read.plate,
+            "confidence": read.confidence,
+            "at": datetime.now().isoformat(timespec="seconds"),
+        }
+        try:
+            self._invoke_on_plate(read, frame, ignore_cooldown=True)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("[%s] anlık plaka işleme hatası: %s", self.gate, exc)
+            return {"ok": False, "plate": read.plate, "message": str(exc)}
+        return {
+            "ok": True,
+            "plate": read.plate,
+            "confidence": read.confidence,
+            "is_foreign": bool(getattr(read, "is_foreign", False)),
+            "country_code": getattr(read, "country_code", "TR"),
+        }
+
     # ------------------------------------------------------------- processor
     def _process_loop(self) -> None:
         last_id = -1
         prev_thumb = None
         motion_until = 0.0
+        warmup_until = time.monotonic() + 8.0
+        last_probe_at = 0.0
         use_motion_gate = self.kind in ("stream", "webcam")
         next_sleep = config.PROCESS_INTERVAL
         while not self._stop.is_set():
             self._sleep(next_sleep)
             next_sleep = config.PROCESS_INTERVAL
-            if not self.lpr_enabled() or not self.anpr.ocr_available:
-                continue
-            with self._frame_lock:
-                fid = self._frame_id
-                frame = None if self._frame is None else self._frame.copy()
-            if frame is None or fid == last_id:
-                continue
-            last_id = fid
-            if use_motion_gate and cv2 is not None:
-                h = frame.shape[0]
-                y1, y2 = int(h * 0.12), int(h * 0.92)
-                band = frame[y1:y2, :] if y2 > y1 else frame
-                thumb = cv2.cvtColor(cv2.resize(band, (160, 90)), cv2.COLOR_BGR2GRAY)
-                if prev_thumb is not None:
-                    diff = float(cv2.absdiff(thumb, prev_thumb).mean())
-                    if diff >= 2.2:
-                        motion_until = time.monotonic() + 5.0
-                prev_thumb = thumb
-                if time.monotonic() > motion_until:
-                    self._votes.clear()
-                    self._reads.clear()
-                    continue
-            result = self.anpr.read(frame)
-            if result is None:
-                self._votes.append("")
-                continue
-            if use_motion_gate:
-                motion_until = max(motion_until, time.monotonic() + 3.0)
-            self._votes.append(result.plate)
-            prev = self._reads.get(result.plate)
-            if prev is None or result.confidence >= prev.confidence:
-                self._reads[result.plate] = result
-            plate, votes = Counter(v for v in self._votes if v).most_common(1)[0]
-            if votes < config.PLATE_MIN_VOTES:
-                next_sleep = min(config.PROCESS_INTERVAL, 0.12)
-                continue
-            # Aynı araç kadrajda dururken sürekli tetiklemeyi engelle (asıl cooldown servis katmanında)
-            now = time.time()
-            if self._last_emitted and self._last_emitted[0] == plate and now - self._last_emitted[1] < 10:
-                continue
-            best = self._reads.get(plate, result)
-            self._last_emitted = (plate, now)
-            self._votes.clear()
-            self._reads.clear()
-            self.last_plate = {
-                "plate": best.plate,
-                "confidence": best.confidence,
-                "at": datetime.now().isoformat(timespec="seconds"),
-            }
             try:
-                self.on_plate(self.gate, best, frame)
+                if not self.lpr_enabled() or not self.anpr.ocr_available:
+                    continue
+                with self._frame_lock:
+                    fid = self._frame_id
+                    frame = None if self._frame is None else self._frame.copy()
+                if frame is None or fid == last_id:
+                    continue
+                last_id = fid
+                now_m = time.monotonic()
+                if use_motion_gate and cv2 is not None:
+                    h = frame.shape[0]
+                    y1, y2 = int(h * 0.12), int(h * 0.92)
+                    band = frame[y1:y2, :] if y2 > y1 else frame
+                    gray = cv2.cvtColor(cv2.resize(band, (160, 90)), cv2.COLOR_BGR2GRAY)
+                    thumb = cv2.GaussianBlur(gray, (5, 5), 0)
+                    if prev_thumb is not None:
+                        diff_img = cv2.absdiff(thumb, prev_thumb)
+                        mean_diff = float(diff_img.mean())
+                        max_diff = float(diff_img.max())
+                        if mean_diff >= 1.5 or max_diff >= 24.0:
+                            motion_until = now_m + 5.0
+                    prev_thumb = thumb
+                    if now_m <= warmup_until:
+                        pass
+                    elif now_m <= motion_until:
+                        pass
+                    elif (now_m - last_probe_at) >= 2.5:
+                        last_probe_at = now_m
+                    else:
+                        self._votes.clear()
+                        self._reads.clear()
+                        continue
+                self._last_read_attempt_at = datetime.now().isoformat(timespec="seconds")
+                result = self.anpr.read(frame)
+                if result is None:
+                    self._votes.append("")
+                    continue
+                if use_motion_gate:
+                    motion_until = max(motion_until, time.monotonic() + 3.0)
+                self._votes.append(result.plate)
+                prev = self._reads.get(result.plate)
+                if prev is None or result.confidence >= prev.confidence:
+                    self._reads[result.plate] = result
+                plate, votes = Counter(v for v in self._votes if v).most_common(1)[0]
+                if votes < config.PLATE_MIN_VOTES:
+                    next_sleep = min(config.PROCESS_INTERVAL, 0.12)
+                    continue
+                # Aynı araç kadrajda dururken sürekli tetiklemeyi engelle (asıl cooldown servis katmanında)
+                now = time.time()
+                if self._last_emitted and self._last_emitted[0] == plate and now - self._last_emitted[1] < 10:
+                    continue
+                best = self._reads.get(plate, result)
+                self._last_emitted = (plate, now)
+                self._votes.clear()
+                self._reads.clear()
+                self.last_plate = {
+                    "plate": best.plate,
+                    "confidence": best.confidence,
+                    "at": datetime.now().isoformat(timespec="seconds"),
+                }
+                self._invoke_on_plate(best, frame, ignore_cooldown=False)
             except Exception as exc:  # noqa: BLE001
-                log.exception("[%s] plaka işleme hatası: %s", self.gate, exc)
+                log.exception("[%s] kare işleme döngüsü hatası: %s", self.gate, exc)
 
 
 class CameraManager:
@@ -351,26 +433,73 @@ class CameraManager:
         self.workers: dict[str, CameraWorker] = {}
         self._lock = threading.Lock()
 
-    def start(self, sources: dict[str, str]) -> None:
-        with self._lock:
-            for gate, src in sources.items():
-                self._restart(gate, src)
+    def start(self, sources: dict[str, str], snapshot_only_channels: set[str] | None = None) -> None:
+        self.update_sources(sources, snapshot_only_channels=snapshot_only_channels)
 
-    def _restart(self, gate: str, source: str) -> None:
+    def _restart(self, gate: str, source: str, snapshot_only: bool = False) -> None:
         old = self.workers.pop(gate, None)
         if old:
             old.stop()
-        worker = CameraWorker(gate, source, self.anpr, self.on_plate, self.lpr_enabled)
+        if snapshot_only and resolve_source(gate, source)[0] == "disabled":
+            return
+        worker = CameraWorker(gate, source, self.anpr, self.on_plate, self.lpr_enabled, snapshot_only=snapshot_only)
         self.workers[gate] = worker
         worker.start()
         log.info("[%s] kamera başlatıldı: %s (%s)", gate, _mask_url(source) or "-", worker.kind)
 
-    def update_source(self, gate: str, source: str) -> None:
+    def update_source(self, gate: str, source: str, snapshot_only: bool = False) -> None:
         with self._lock:
             current = self.workers.get(gate)
-            if current and current.source == source:
+            if current and current.source == source and current.snapshot_only == snapshot_only:
                 return
-            self._restart(gate, source)
+            self._restart(gate, source, snapshot_only=snapshot_only)
+
+    def update_sources(self, sources: dict[str, str], snapshot_only_channels: set[str] | None = None) -> None:
+        """2 aşamalı atomik güncelleme: Faz 1 paralel durdur, Faz 2 yeni kaynakları başlat."""
+        snap_set = {c.upper() for c in (snapshot_only_channels or set())}
+        norm_sources = {str(k).upper(): ("" if v is None else str(v)) for k, v in sources.items()}
+        with self._lock:
+            to_stop: list[tuple[str, CameraWorker]] = []
+            stopped_sources: set[str] = set()
+            for ch in list(self.workers.keys()):
+                w = self.workers[ch]
+                if ch not in norm_sources:
+                    to_stop.append((ch, self.workers.pop(ch)))
+                    continue
+                new_src = norm_sources[ch]
+                new_snap = ch in snap_set
+                if new_snap and resolve_source(ch, new_src)[0] == "disabled":
+                    to_stop.append((ch, self.workers.pop(ch)))
+                elif w.source != new_src or w.snapshot_only != new_snap:
+                    to_stop.append((ch, self.workers.pop(ch)))
+
+            # Faz 1: paralel durdur ve join et
+            for _ch, old in to_stop:
+                if old.source:
+                    stopped_sources.add(old.source)
+                old.request_stop()
+            for _ch, old in to_stop:
+                old.join(timeout=4.0)
+
+            has_swap = any(
+                (src in stopped_sources and src != "")
+                for ch, src in norm_sources.items()
+                if ch not in self.workers
+            )
+            if to_stop and (has_swap or len(to_stop) >= 2):
+                time.sleep(0.25)
+
+            # Faz 2: yeni kaynakları başlat
+            for ch, src in norm_sources.items():
+                is_snap = ch in snap_set
+                if is_snap and resolve_source(ch, src)[0] == "disabled":
+                    continue
+                if ch in self.workers:
+                    continue
+                worker = CameraWorker(ch, src, self.anpr, self.on_plate, self.lpr_enabled, snapshot_only=is_snap)
+                self.workers[ch] = worker
+                worker.start()
+                log.info("[%s] kamera başlatıldı: %s (%s)", ch, _mask_url(src) or "-", worker.kind)
 
     def stop_all(self) -> None:
         with self._lock:

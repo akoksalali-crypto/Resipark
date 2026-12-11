@@ -366,9 +366,20 @@ class _BlocksPoolsPanelState extends State<BlocksPoolsPanel> {
         return false;
       }
       if (q.isNotEmpty) {
-        final hay = '${g['name'] ?? ''} ${g['unit_no'] ?? ''} ${g['block_name'] ?? ''} ${g['contact_name'] ?? ''}'
-            .toLowerCase();
-        if (!hay.contains(q)) return false;
+        final qNorm = normalizeInput(q);
+        final members = (g['members'] as List? ?? []).whereType<Map>();
+        final memberText = members.map((m) {
+          final extras = (m['extra_plates'] as List? ?? [])
+              .whereType<Map>()
+              .map((ep) => '${ep['plate_number'] ?? ''} ${ep['plate_display'] ?? ''}')
+              .join(' ');
+          return '${m['plate_number'] ?? ''} ${m['plate_display'] ?? ''} ${m['owner_name'] ?? ''} $extras';
+        }).join(' ');
+        final hay =
+            '${g['name'] ?? ''} ${g['unit_no'] ?? ''} ${g['block_name'] ?? ''} ${g['contact_name'] ?? ''} $memberText'
+                .toLowerCase();
+        final hayNorm = normalizeInput(hay);
+        if (!hay.contains(q) && (qNorm.isEmpty || !hayNorm.contains(qNorm))) return false;
       }
       return true;
     }).toList();
@@ -705,7 +716,7 @@ class _BlocksPoolsPanelState extends State<BlocksPoolsPanel> {
                       onChanged: (_) => setState(() {}),
                       decoration: InputDecoration(
                         isDense: true,
-                        hintText: 'Daire / Firma ara...',
+                        hintText: 'Daire / Firma / Plaka ara...',
                         prefixIcon: const Icon(Icons.search, size: 16),
                         suffixIcon: _groupSearchCtrl.text.isNotEmpty
                             ? IconButton(
@@ -811,14 +822,49 @@ class _BlocksPoolsPanelState extends State<BlocksPoolsPanel> {
   Widget _buildGroupCard(Map<String, dynamic> g) {
     final isRes = (g['group_type'] ?? 'CORPORATE') == 'RESIDENCE_UNIT';
     final grpActive = g['is_active'] != false;
-    final maxC = toInt(g['max_concurrent_vehicles']) <= 0 ? 1 : toInt(g['max_concurrent_vehicles']);
+    final maxC = math.max(0, toInt(g['max_concurrent_vehicles']));
     final actC = toInt(g['active_count']);
-    final full = actC >= maxC;
-    final occColor = full ? AppColors.red : (actC > 0 ? AppColors.amber : AppColors.green);
+    final occColor = maxC == 0
+        ? (actC > 0 ? AppColors.red : AppColors.textSecondary)
+        : (actC >= maxC ? AppColors.red : (actC > 0 ? AppColors.amber : AppColors.green));
     final policy = (g['overflow_policy'] ?? 'HOURLY_TARIFF') == 'BLOCK_ENTRY'
         ? 'Kota Dolunca Bariyeri Açma'
         : 'Kota Dolunca Geçişe İzin Ver';
     final activePlates = (g['active_plates'] as List? ?? []).whereType<Map>().toList();
+    final members = (g['members'] as List? ?? []).whereType<Map>().toList();
+    final inLotSet = activePlates
+        .map((ap) => '${ap['plate_number'] ?? ''}'.trim())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    final List<Map<String, dynamic>> definedPlates = [];
+    final seenPlates = <String>{};
+    for (final m in members) {
+      final p = '${m['plate_number'] ?? ''}'.trim();
+      final owner = '${m['owner_name'] ?? ''}'.trim();
+      final mActive = m['is_active'] != false;
+      if (p.isNotEmpty && seenPlates.add(p)) {
+        definedPlates.add({
+          'plate_number': p,
+          'owner_name': owner,
+          'is_active': mActive,
+          'is_foreign_plate': m['is_foreign_plate'] == true,
+          'is_extra': false,
+        });
+      }
+      final extras = (m['extra_plates'] as List? ?? []).whereType<Map>();
+      for (final ep in extras) {
+        final epPlate = '${ep['plate_number'] ?? ''}'.trim();
+        if (epPlate.isNotEmpty && seenPlates.add(epPlate)) {
+          definedPlates.add({
+            'plate_number': epPlate,
+            'owner_name': owner,
+            'is_active': mActive && (ep['is_active'] != false),
+            'is_foreign_plate': ep['is_foreign_plate'] == true,
+            'is_extra': true,
+          });
+        }
+      }
+    }
     final blockName = (g['block_name'] ?? '').toString();
 
     return Container(
@@ -956,6 +1002,61 @@ class _BlocksPoolsPanelState extends State<BlocksPoolsPanel> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text(
+                'Tanımlı Plakalar:',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              if (definedPlates.isEmpty)
+                Text(
+                  'Henüz tanımlı plaka yok',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                )
+              else
+                ...definedPlates.map((dp) {
+                  final plate = '${dp['plate_number'] ?? ''}';
+                  final isActivePlate = dp['is_active'] != false;
+                  final inLot = inLotSet.contains(plate);
+                  final owner = '${dp['owner_name'] ?? ''}'.trim();
+                  final isExtra = dp['is_extra'] == true;
+                  final tipParts = <String>[
+                    if (owner.isNotEmpty) owner,
+                    if (isExtra) 'Ek / İkame Plaka',
+                    if (!isActivePlate) 'Pasif',
+                    if (inLot) 'Şu an içeride',
+                  ];
+                  Widget badge = PlateBadge(
+                    plate: plate,
+                    isForeign: dp['is_foreign_plate'] == true,
+                  );
+                  if (!isActivePlate) {
+                    badge = Opacity(opacity: 0.45, child: badge);
+                  }
+                  if (inLot) {
+                    badge = Container(
+                      padding: const EdgeInsets.all(1.5),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: AppColors.green, width: 1.5),
+                      ),
+                      child: badge,
+                    );
+                  }
+                  return tipParts.isEmpty
+                      ? badge
+                      : Tooltip(message: tipParts.join(' • '), child: badge);
+                }),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
                 'Şu An İçeride:',
                 style: TextStyle(
                   fontSize: 11.5,
@@ -969,7 +1070,13 @@ class _BlocksPoolsPanelState extends State<BlocksPoolsPanel> {
                   style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
                 )
               else
-                ...activePlates.map((ap) => PlateBadge(plate: '${ap['plate_number'] ?? ''}')),
+                ...activePlates.map(
+                  (ap) => PlateBadge(
+                    plate: '${ap['plate_number'] ?? ''}',
+                    isForeign: ap['is_foreign_plate'] == true,
+                    countryCode: ap['country_code']?.toString(),
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 10),
@@ -1107,6 +1214,11 @@ class _GroupFormDialogState extends State<_GroupFormDialog> {
   }
 
   Future<void> _submit() async {
+    final parsedMax = int.tryParse(_maxCtrl.text.trim());
+    if (parsedMax == null || parsedMax < 0) {
+      setState(() => _err = 'Kota 0 veya daha büyük bir sayı olmalıdır.');
+      return;
+    }
     setState(() {
       _saving = true;
       _err = null;
@@ -1119,7 +1231,7 @@ class _GroupFormDialogState extends State<_GroupFormDialog> {
         'unit_no': unitNo.isEmpty ? null : unitNo,
         'name': _nameCtrl.text.trim(),
         'group_type': _groupType,
-        'max_concurrent_vehicles': int.tryParse(_maxCtrl.text.trim()) ?? 1,
+        'max_concurrent_vehicles': parsedMax,
         'overflow_policy': _overflowPolicy,
         'contact_name': _contactCtrl.text.trim().isEmpty ? null : _contactCtrl.text.trim(),
         'contact_phone': _phoneCtrl.text.trim().isEmpty ? null : _phoneCtrl.text.trim(),
@@ -1181,7 +1293,7 @@ class _GroupFormDialogState extends State<_GroupFormDialog> {
                               _groupType = (b['block_type'] ?? 'RESIDENCE') == 'RESIDENCE'
                                   ? 'RESIDENCE_UNIT'
                                   : 'CORPORATE';
-                              _maxCtrl.text = '${toInt(b['default_quota']) > 0 ? toInt(b['default_quota']) : 1}';
+                              _maxCtrl.text = '${math.max(0, toInt(b['default_quota']))}';
                               _overflowPolicy = '${b['default_overflow_policy'] ?? 'HOURLY_TARIFF'}';
                             }
                           }
@@ -1320,6 +1432,7 @@ class _BlockFormDialogState extends State<_BlockFormDialog> {
   late final TextEditingController _sortCtrl;
   String _blockType = 'RESIDENCE';
   String _overflowPolicy = 'HOURLY_TARIFF';
+  bool _applyToExistingUnits = true;
   bool _saving = false;
   String? _err;
 
@@ -1347,6 +1460,11 @@ class _BlockFormDialogState extends State<_BlockFormDialog> {
   }
 
   Future<void> _submit() async {
+    final parsedQuota = int.tryParse(_quotaCtrl.text.trim());
+    if (parsedQuota == null || parsedQuota < 0) {
+      setState(() => _err = 'Varsayılan kota 0 veya daha büyük bir sayı olmalıdır.');
+      return;
+    }
     setState(() {
       _saving = true;
       _err = null;
@@ -1356,7 +1474,7 @@ class _BlockFormDialogState extends State<_BlockFormDialog> {
       final payload = {
         'name': _nameCtrl.text.trim(),
         'block_type': _blockType,
-        'default_quota': int.tryParse(_quotaCtrl.text.trim()) ?? 2,
+        'default_quota': parsedQuota,
         'default_overflow_policy': _overflowPolicy,
         'sort_order': int.tryParse(_sortCtrl.text.trim()) ?? 0,
         'is_active': true,
@@ -1364,7 +1482,10 @@ class _BlockFormDialogState extends State<_BlockFormDialog> {
       if (widget.existing == null) {
         await api.post('/api/blocks', payload);
       } else {
-        await api.put('/api/blocks/${widget.existing!['id']}', payload);
+        await api.put('/api/blocks/${widget.existing!['id']}', {
+          ...payload,
+          'apply_to_existing_units': _applyToExistingUnits,
+        });
       }
       if (mounted) Navigator.of(context).pop(true);
     } catch (e) {
@@ -1455,6 +1576,22 @@ class _BlockFormDialogState extends State<_BlockFormDialog> {
                 ),
               ],
             ),
+            if (widget.existing != null && toInt(widget.existing!['unit_count']) > 0) ...[
+              const SizedBox(height: 8),
+              SwitchListTile(
+                value: _applyToExistingUnits,
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  'Mevcut dairelere de uygula (${toInt(widget.existing!['unit_count'])} birim)',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                subtitle: Text(
+                  'Bloktaki mevcut dairelerin araç kotası ve taşma kuralı güncellenir',
+                  style: TextStyle(fontSize: 11, color: AppColors.textSecondary),
+                ),
+                onChanged: (v) => setState(() => _applyToExistingUnits = v),
+              ),
+            ],
             if (_err != null)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
@@ -1518,6 +1655,11 @@ class _BulkUnitsDialogState extends State<_BulkUnitsDialog> {
   }
 
   Future<void> _submit() async {
+    final parsedQuota = int.tryParse(_quotaCtrl.text.trim());
+    if (parsedQuota == null || parsedQuota < 0) {
+      setState(() => _err = 'Kota 0 veya daha büyük bir sayı olmalıdır.');
+      return;
+    }
     setState(() {
       _saving = true;
       _err = null;
@@ -1530,7 +1672,7 @@ class _BulkUnitsDialogState extends State<_BulkUnitsDialog> {
         'prefix': _prefixCtrl.text,
         'start_no': startNo,
         'end_no': endNo,
-        'max_concurrent_vehicles': int.tryParse(_quotaCtrl.text.trim()) ?? 2,
+        'max_concurrent_vehicles': parsedQuota,
         'overflow_policy': _overflowPolicy,
       });
       if (mounted) Navigator.of(context).pop(true);
@@ -1753,7 +1895,8 @@ class _BulkGroupPlatesDialogState extends State<_BulkGroupPlatesDialog> {
                 textCapitalization: TextCapitalization.characters,
                 decoration: const InputDecoration(
                   labelText: 'Plakalar (Satır satır veya virgülle ayırın)',
-                  hintText: '34ABC101\n34ABC102\n34XYZ99',
+                  hintText: '34ABC101\nDE M AB 1234\nBG CB 4521 KT',
+                  helperText: 'Türk ve yabancı plakalar desteklenir.',
                   isDense: true,
                 ),
               ),
@@ -1980,7 +2123,10 @@ class _GroupMembersDialogState extends State<_GroupMembersDialog> {
                                 ),
                                 child: Row(
                                   children: [
-                                    PlateBadge(plate: '${m['plate_number'] ?? ''}'),
+                                    PlateBadge(
+                                      plate: '${m['plate_number'] ?? ''}',
+                                      isForeign: m['is_foreign_plate'] == true,
+                                    ),
                                     const SizedBox(width: 8),
                                     Expanded(
                                       child: Text(

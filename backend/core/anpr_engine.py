@@ -234,6 +234,32 @@ def normalize_foreign_plate(raw: str) -> str | None:
     return None
 
 
+def normalize_manual_plate(raw: str, allow_foreign: bool = True) -> str | None:
+    """Manuel giriş için Türk veya yabancı/özel plakayı normalize eder."""
+    raw_str = (raw or "").strip()
+    if not raw_str:
+        return None
+    cleaned = clean_text(raw_str)
+    if is_valid_plate(cleaned):
+        return cleaned
+    if cleaned.startswith("TR") and is_valid_plate(cleaned[2:]):
+        return cleaned[2:]
+    if not allow_foreign:
+        return normalize_plate(raw_str)
+    foreign = normalize_foreign_plate(raw_str)
+    if foreign is not None:
+        return foreign
+    upper = raw_str.translate(_TR_CHAR_MAP).upper()
+    tokens = [clean_text(t) for t in re.split(r"[\s\-]+", upper) if clean_text(t)]
+    if len(tokens) >= 2 and tokens[0] in _FOREIGN_STRIP_UNAMBIGUOUS and tokens[0] != "TR":
+        stripped = "".join(tokens[1:])
+        if 3 <= len(stripped) <= 16:
+            return stripped
+    if 3 <= len(cleaned) <= 16:
+        return cleaned
+    return None
+
+
 def format_plate(plate: str) -> str:
     """34ABC123 -> '34 ABC 123' (görüntüleme için)."""
     m = re.match(r"^(\d{2})([A-Z]{1,3})(\d{2,4})$", plate or "")

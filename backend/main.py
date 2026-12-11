@@ -63,6 +63,11 @@ def _hello() -> dict:
     if ctx.service:
         data["stats"] = ctx.service.stats()
         data["settings"] = settings.public_all()
+        data["demo"] = ctx.service.demo_status()
+        data["pending_attention"] = ctx.service.get_pending_attention()
+    else:
+        data["demo"] = db.get_demo_state()
+        data["pending_attention"] = None
     if ctx.cameras:
         data["cameras"] = ctx.cameras.status()
     if ctx.anpr:
@@ -79,6 +84,21 @@ CAMERA_KEYS = (
     ("EXIT_REAR", "exit_rear_rtsp_url"),
 )
 
+SIDE_CAMERA_KEYS = (
+    ("SIDE_LEFT", "side_left_rtsp_url"),
+    ("SIDE_RIGHT", "side_right_rtsp_url"),
+)
+
+SIDE_CAMERA_CHANNELS = frozenset({"SIDE_LEFT", "SIDE_RIGHT"})
+
+
+def _build_camera_sources(cfg: dict) -> dict[str, str]:
+    sources = {ch: (cfg.get(key) or "") for ch, key in CAMERA_KEYS}
+    side_on = (cfg.get("side_cameras_enabled", "0") or "0") == "1"
+    for ch, key in SIDE_CAMERA_KEYS:
+        sources[ch] = (cfg.get(key) or "") if side_on else ""
+    return sources
+
 
 def _on_settings_changed(old: dict, new: dict) -> None:
     anpr_engine.allow_foreign_plates = new.get("foreign_plate_lpr_enabled", "1") != "0"
@@ -86,9 +106,9 @@ def _on_settings_changed(old: dict, new: dict) -> None:
         ctx.relay.wake_monitor()
     if ctx.cameras is None:
         return
-    for channel, key in CAMERA_KEYS:
-        if old.get(key) != new.get(key):
-            ctx.cameras.update_source(channel, new.get(key, ""))
+    watch_keys = [k for _, k in CAMERA_KEYS] + [k for _, k in SIDE_CAMERA_KEYS] + ["side_cameras_enabled"]
+    if any(old.get(k) != new.get(k) for k in watch_keys):
+        ctx.cameras.update_sources(_build_camera_sources(new), snapshot_only_channels=SIDE_CAMERA_CHANNELS)
 
 
 async def _status_broadcaster() -> None:
@@ -123,7 +143,7 @@ async def lifespan(app: FastAPI):
         anpr_engine.allow_foreign_plates = settings.get("foreign_plate_lpr_enabled", "1") != "0"
         anpr_engine.load_async()
 
-        def on_plate(channel, read, frame):
+        def on_plate(channel, read, frame, ignore_cooldown: bool = False):
             ch = channel.upper()
             gate = "ENTRY" if ch.startswith("ENTRY") else "EXIT"
             role = "REAR" if ch.endswith("_REAR") else "FRONT"
@@ -133,13 +153,14 @@ async def lifespan(app: FastAPI):
                 read.confidence,
                 frame=frame,
                 source="CAMERA",
+                ignore_cooldown=ignore_cooldown,
                 camera_role=role,
                 allow_foreign=bool(getattr(read, "is_foreign", False)),
                 country_code=getattr(read, "country_code", None),
             )
 
         ctx.cameras = CameraManager(anpr_engine, on_plate, lambda: settings.get("lpr_enabled", "1") != "0")
-        ctx.cameras.start({ch: settings.get(key) for ch, key in CAMERA_KEYS})
+        ctx.cameras.start(_build_camera_sources(settings.all()), snapshot_only_channels=SIDE_CAMERA_CHANNELS)
         ctx.service.set_snapshot_provider(
             lambda ch: w.latest_jpeg() if (ctx.cameras and (w := ctx.cameras.get(ch)) is not None) else None
         )
@@ -197,6 +218,7 @@ app = FastAPI(
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.include_router(routes_auth.router)
 app.include_router(routes_parking.router)
+app.include_router(routes_parking.root_router)
 app.include_router(routes_admin.router)
 app.include_router(routes_comms.sms_router)
 app.include_router(routes_analytics.router)
@@ -214,6 +236,7 @@ def health():
         "db_error": ctx.db_error,
         "relay_mode": settings.get("relay_mode") if ctx.db_ok else None,
         "edition": edition_manager.get_edition_state(settings) if ctx.db_ok else None,
+        "demo": ctx.service.demo_status() if ctx.service else db.get_demo_state(),
         "anpr": ctx.anpr.info() if ctx.anpr else None,
         "ws_clients": len(manager.active),
     }

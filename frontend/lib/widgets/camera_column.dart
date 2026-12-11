@@ -8,6 +8,7 @@ import '../core/theme.dart';
 import '../models/models.dart';
 import '../state/parking_provider.dart';
 import 'capture_image.dart';
+import 'pin_dialog.dart';
 import 'plate_badge.dart';
 
 /// Kamera durum haritasındaki `width` / `height` alanlarından en-boy oranını hesaplar.
@@ -153,6 +154,7 @@ class CameraColumn extends StatelessWidget {
 
 Future<void> _showManualEntryDialog(BuildContext context, ParkingProvider p) async {
     final ctrl = TextEditingController(text: (p.entryGate.plate ?? '').trim());
+    final unitCtrl = TextEditingController();
     final keySlotCtrl = TextEditingController();
     var isForeign = false;
     final ok = await showDialog<bool>(
@@ -162,41 +164,51 @@ Future<void> _showManualEntryDialog(BuildContext context, ParkingProvider p) asy
           title: const Text('Manuel Araç Girişi'),
           content: SizedBox(
             width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Kamera plakayı okuyamadığında plakayı elle girerek giriş oturumu açar ve giriş bariyerini tetikler.',
-                  style: TextStyle(color: AppColors.textSecondary, fontSize: 12.5),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: ctrl,
-                  autofocus: true,
-                  textCapitalization: TextCapitalization.characters,
-                  decoration: const InputDecoration(
-                    labelText: 'Plaka',
-                    hintText: 'Örn: 34ABC123 veya M-AB123',
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Kamera plakayı okuyamadığında plakayı elle girerek giriş oturumu açar ve giriş bariyerini tetikler.',
+                    style: TextStyle(color: AppColors.textSecondary, fontSize: 12.5),
                   ),
-                  onSubmitted: (_) => Navigator.of(ctx).pop(true),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: keySlotCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Anahtar / Raf No (Vale - Opsiyonel)',
-                    hintText: 'Örn: A12',
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: ctrl,
+                    autofocus: true,
+                    textCapitalization: TextCapitalization.characters,
+                    decoration: const InputDecoration(
+                      labelText: 'Plaka',
+                      hintText: 'Örn: 34ABC123 veya M-AB123',
+                    ),
+                    onSubmitted: (_) => Navigator.of(ctx).pop(true),
                   ),
-                ),
-                const SizedBox(height: 4),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  value: isForeign,
-                  title: const Text('Yabancı / Özel Plaka Formatı', style: TextStyle(fontSize: 13)),
-                  onChanged: (v) => setS(() => isForeign = v == true),
-                ),
-              ],
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: unitCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Gidilecek Birim / Daire (Opsiyonel)',
+                      hintText: 'Örn: A Blok - Daire 5',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: keySlotCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Anahtar / Raf No (Vale - Opsiyonel)',
+                      hintText: 'Örn: A12',
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: isForeign,
+                    title: const Text('Yabancı / Özel Plaka Formatı', style: TextStyle(fontSize: 13)),
+                    onChanged: (v) => setS(() => isForeign = v == true),
+                  ),
+                ],
+              ),
             ),
           ),
           actions: [
@@ -206,14 +218,17 @@ Future<void> _showManualEntryDialog(BuildContext context, ParkingProvider p) asy
         ),
       ),
     );
+    final unitLabel = unitCtrl.text.trim();
     if (ok == true && ctrl.text.trim().isNotEmpty) {
       await p.manualEntry(
         ctrl.text,
         isForeignPlate: isForeign,
         keySlot: keySlotCtrl.text,
+        visitUnitLabel: unitLabel.isEmpty ? null : unitLabel,
       );
     }
     ctrl.dispose();
+    unitCtrl.dispose();
     keySlotCtrl.dispose();
   }
 
@@ -226,6 +241,7 @@ Future<void> _showManualBarrierDialog(
     final plateCtrl = TextEditingController(
       text: isEntry ? (p.entryGate.plate ?? '').trim() : '',
     );
+    final unitCtrl = TextEditingController();
     final notesCtrl = TextEditingController(
       text: isEntry ? 'Güvenlik manuel giriş onayı' : 'Operatör manuel açma',
     );
@@ -287,6 +303,16 @@ Future<void> _showManualBarrierDialog(
                   },
                   onSubmitted: isEntry ? (_) => submit(ctx, setS) : null,
                 ),
+                if (isEntry) ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: unitCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Gidilecek Birim / Daire (Opsiyonel)',
+                      hintText: 'Örn: A Blok - Daire 5',
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 10),
                 TextField(
                   controller: notesCtrl,
@@ -325,12 +351,14 @@ Future<void> _showManualBarrierDialog(
       ),
     );
 
+    final unitLabel = unitCtrl.text.trim();
     if (confirm == true) {
       if (isEntry) {
         await p.manualEntry(
           plateCtrl.text,
           isForeignPlate: isForeign,
           notes: notesCtrl.text,
+          visitUnitLabel: unitLabel.isEmpty ? null : unitLabel,
         );
       } else {
         await p.manualOpenBarrier(
@@ -341,6 +369,7 @@ Future<void> _showManualBarrierDialog(
       }
     }
     plateCtrl.dispose();
+    unitCtrl.dispose();
     notesCtrl.dispose();
   }
 
@@ -429,6 +458,72 @@ class _GateCameraCard extends StatefulWidget {
 
 class _GateCameraCardState extends State<_GateCameraCard> {
   bool _showRear = false;
+  bool _triggeringRead = false;
+
+  String get _activeChannel {
+    final rearSrc = (widget.rearStatus['source'] ?? '').toString();
+    final hasRear = rearSrc.isNotEmpty && rearSrc.toUpperCase() != 'DISABLED';
+    final showingRear = hasRear && _showRear && !widget.sideBySide;
+    return showingRear ? '${widget.gate}_REAR' : widget.gate;
+  }
+
+  Future<void> _handleChannelDrop(
+    BuildContext context,
+    ParkingProvider p,
+    String fromCh,
+    String toCh,
+  ) async {
+    final f = fromCh.toUpperCase();
+    final t = toCh.toUpperCase();
+    if (f == t) return;
+
+    final isFrontGatePair =
+        (f == 'ENTRY' && t == 'EXIT') || (f == 'EXIT' && t == 'ENTRY');
+    if (isFrontGatePair) {
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Kamera / Kart Yer Değiştirme'),
+          content: const Text(
+            'Yalnızca ekrandaki Giriş/Çıkış kartlarının yerini mi değiştirmek istersiniz, yoksa arka plandaki RTSP kamera kaynaklarını da kalıcı olarak takas edelim mi?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('İptal'),
+            ),
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop('CARDS'),
+              child: const Text('Kartların Yerini Değiştir'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.of(ctx).pop('RTSP'),
+              child: const Text('RTSP Kaynaklarını Takas Et'),
+            ),
+          ],
+        ),
+      );
+      if (choice == 'CARDS') {
+        p.toggleEntryExitCards();
+        return;
+      }
+      if (choice != 'RTSP' || !context.mounted) return;
+    }
+
+    final unlocked = await ensureAdminUnlocked(context);
+    if (!unlocked) return;
+    await p.swapSpecificCameraChannels(f, t);
+  }
+
+  Future<void> _triggerInstantRead(ParkingProvider p) async {
+    if (_triggeringRead) return;
+    setState(() => _triggeringRead = true);
+    try {
+      await p.triggerCameraRead(_activeChannel);
+    } finally {
+      if (mounted) setState(() => _triggeringRead = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -450,6 +545,14 @@ class _GateCameraCardState extends State<_GateCameraCard> {
     final connected = showSideBySide ? (frontConnected || rearConnected) : (activeStatus['connected'] == true);
     final src = (activeStatus['source'] ?? '').toString();
     final fps = toDouble(activeStatus['fps']);
+    final w = toInt(activeStatus['width']);
+    final h = toInt(activeStatus['height']);
+    final procAlive = activeStatus['processor_alive'] == true;
+    final lastAttempt = (activeStatus['last_read_attempt_at'] ?? '').toString();
+    final tooltipMsg =
+        'FPS: ${fps.toStringAsFixed(1)} | Çözünürlük: ${w > 0 && h > 0 ? '${w}x$h' : '-'}\n'
+        'ANPR İşleyici: ${procAlive ? 'Aktif' : 'Beklemede'}\n'
+        'Son tarama: ${lastAttempt.isEmpty ? '-' : lastAttempt}';
     final statusText = showSideBySide
         ? (frontConnected && rearConnected ? '2/2 Canlı' : (connected ? 'Canlı' : 'Beklemede'))
         : (connected
@@ -458,6 +561,48 @@ class _GateCameraCardState extends State<_GateCameraCard> {
     final dotColor = connected
         ? AppColors.green
         : (src == 'MOCK_VIDEO' ? AppColors.amber : AppColors.textSecondary);
+    final p = context.read<ParkingProvider>();
+
+    Widget buildHeaderDragHandle() {
+      final handle = widget.dragHandle ??
+          Icon(Icons.drag_indicator, size: 16, color: AppColors.textSecondary);
+      return DragTarget<String>(
+        onWillAcceptWithDetails: (d) => d.data != widget.gate,
+        onAcceptWithDetails: (d) => _handleChannelDrop(context, p, d.data, widget.gate),
+        builder: (ctx, cand, _) => Draggable<String>(
+          data: widget.gate,
+          feedback: Material(
+            color: AppColors.surface,
+            elevation: 6,
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Text(
+                widget.title,
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  color: widget.accent,
+                  fontSize: 12,
+                ),
+              ),
+            ),
+          ),
+          child: Tooltip(
+            message: 'Başka kamera kartı veya görüntüsünün üstüne sürükleyerek takas edin',
+            child: Container(
+              padding: const EdgeInsets.all(2),
+              decoration: cand.isNotEmpty
+                  ? BoxDecoration(
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: AppColors.blue),
+                    )
+                  : null,
+              child: handle,
+            ),
+          ),
+        ),
+      );
+    }
 
     return Card(
       child: Padding(
@@ -469,10 +614,8 @@ class _GateCameraCardState extends State<_GateCameraCard> {
             Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                if (widget.dragHandle != null) ...[
-                  widget.dragHandle!,
-                  const SizedBox(width: 4),
-                ],
+                buildHeaderDragHandle(),
+                const SizedBox(width: 4),
                 Expanded(
                   child: Wrap(
                     spacing: 6,
@@ -501,31 +644,34 @@ class _GateCameraCardState extends State<_GateCameraCard> {
                           ),
                         ],
                       ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: AppColors.bg,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: AppColors.border),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
-                            ),
-                            const SizedBox(width: 5),
-                            Flexible(
-                              child: Text(
-                                statusText,
-                                overflow: TextOverflow.ellipsis,
-                                maxLines: 1,
-                                style: TextStyle(fontSize: 10.5, color: AppColors.textSecondary),
+                      Tooltip(
+                        message: tooltipMsg,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: AppColors.bg,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: AppColors.border),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
                               ),
-                            ),
-                          ],
+                              const SizedBox(width: 5),
+                              Flexible(
+                                child: Text(
+                                  statusText,
+                                  overflow: TextOverflow.ellipsis,
+                                  maxLines: 1,
+                                  style: TextStyle(fontSize: 10.5, color: AppColors.textSecondary),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                       if (hasRear && !showSideBySide)
@@ -571,6 +717,28 @@ class _GateCameraCardState extends State<_GateCameraCard> {
                     ],
                   ),
                 ),
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: 'Mevcut görüntüden anında plaka oku (ANPR)',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: _triggeringRead ? null : () => _triggerInstantRead(p),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: _triggeringRead
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Icon(
+                              Icons.document_scanner_outlined,
+                              size: 16,
+                              color: widget.accent,
+                            ),
+                    ),
+                  ),
+                ),
                 if (widget.onToggleSideBySide != null) ...[
                   const SizedBox(width: 4),
                   Tooltip(
@@ -609,55 +777,71 @@ class _GateCameraCardState extends State<_GateCameraCard> {
             ),
             const SizedBox(height: 8),
 
-            // Kamera Görüntüsü (en-boy oranı korunur, kırpma yapılmaz)
+            // Kamera Görüntüsü (en-boy oranı korunur, kırpma yapılmaz, sürükle-bırak takas)
             Expanded(
               child: showSideBySide
                   ? Row(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Expanded(
-                          child: Center(
-                            child: AspectRatio(
-                              aspectRatio: frontAspect,
-                              child: CaptureImage(
-                                imagePath: widget.gateView.image,
-                                liveBytes: widget.liveBytes,
-                                fit: BoxFit.contain,
-                                placeholder: 'Ön kamera bekleniyor',
-                                badgeText: '${widget.gate == 'ENTRY' ? 'GİRİŞ' : 'ÇIKIŞ'} ÖN',
+                          child: _DraggableCameraFeed(
+                            channel: widget.gate,
+                            label: '${widget.gate == 'ENTRY' ? 'GİRİŞ' : 'ÇIKIŞ'} ÖN',
+                            onSwapRequested: (from, to) => _handleChannelDrop(context, p, from, to),
+                            child: Center(
+                              child: AspectRatio(
+                                aspectRatio: frontAspect,
+                                child: CaptureImage(
+                                  imagePath: widget.gateView.image,
+                                  liveBytes: widget.liveBytes,
+                                  fit: BoxFit.contain,
+                                  placeholder: 'Ön kamera bekleniyor',
+                                  badgeText: '${widget.gate == 'ENTRY' ? 'GİRİŞ' : 'ÇIKIŞ'} ÖN',
+                                ),
                               ),
                             ),
                           ),
                         ),
                         const SizedBox(width: 6),
                         Expanded(
-                          child: Center(
-                            child: AspectRatio(
-                              aspectRatio: rearAspect,
-                              child: CaptureImage(
-                                imagePath: null,
-                                liveBytes: widget.rearBytes,
-                                fit: BoxFit.contain,
-                                placeholder: 'Arka kamera bekleniyor',
-                                badgeText: '${widget.gate == 'ENTRY' ? 'GİRİŞ' : 'ÇIKIŞ'} ARKA',
+                          child: _DraggableCameraFeed(
+                            channel: '${widget.gate}_REAR',
+                            label: '${widget.gate == 'ENTRY' ? 'GİRİŞ' : 'ÇIKIŞ'} ARKA',
+                            onSwapRequested: (from, to) => _handleChannelDrop(context, p, from, to),
+                            child: Center(
+                              child: AspectRatio(
+                                aspectRatio: rearAspect,
+                                child: CaptureImage(
+                                  imagePath: null,
+                                  liveBytes: widget.rearBytes,
+                                  fit: BoxFit.contain,
+                                  placeholder: 'Arka kamera bekleniyor',
+                                  badgeText: '${widget.gate == 'ENTRY' ? 'GİRİŞ' : 'ÇIKIŞ'} ARKA',
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ],
                     )
-                  : Center(
-                      child: AspectRatio(
-                        aspectRatio: activeAspect,
-                        child: CaptureImage(
-                          imagePath: showingRear ? null : widget.gateView.image,
-                          liveBytes: activeBytes,
-                          fit: BoxFit.contain,
-                          placeholder: src == 'MOCK_VIDEO'
-                              ? 'Kamera bağlantısı yapılandırılmadı\nSite Ayarları üzerinden kamera adresi girin'
-                              : 'Kamera görüntüsü bekleniyor',
-                          badgeText:
-                              '${widget.gate == 'ENTRY' ? 'GİRİŞ' : 'ÇIKIŞ'} (${showingRear ? 'ARKA' : 'ÖN'})',
+                  : _DraggableCameraFeed(
+                      channel: _activeChannel,
+                      label:
+                          '${widget.gate == 'ENTRY' ? 'GİRİŞ' : 'ÇIKIŞ'} (${showingRear ? 'ARKA' : 'ÖN'})',
+                      onSwapRequested: (from, to) => _handleChannelDrop(context, p, from, to),
+                      child: Center(
+                        child: AspectRatio(
+                          aspectRatio: activeAspect,
+                          child: CaptureImage(
+                            imagePath: showingRear ? null : widget.gateView.image,
+                            liveBytes: activeBytes,
+                            fit: BoxFit.contain,
+                            placeholder: src == 'MOCK_VIDEO'
+                                ? 'Kamera bağlantısı yapılandırılmadı\nSite Ayarları üzerinden kamera adresi girin'
+                                : 'Kamera görüntüsü bekleniyor',
+                            badgeText:
+                                '${widget.gate == 'ENTRY' ? 'GİRİŞ' : 'ÇIKIŞ'} (${showingRear ? 'ARKA' : 'ÖN'})',
+                          ),
                         ),
                       ),
                     ),
@@ -751,6 +935,67 @@ class _GateCameraCardState extends State<_GateCameraCard> {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _DraggableCameraFeed extends StatelessWidget {
+  final String channel;
+  final String label;
+  final Widget child;
+  final Future<void> Function(String fromCh, String toCh) onSwapRequested;
+
+  const _DraggableCameraFeed({
+    required this.channel,
+    required this.label,
+    required this.child,
+    required this.onSwapRequested,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return DragTarget<String>(
+      onWillAcceptWithDetails: (d) => d.data != channel,
+      onAcceptWithDetails: (d) => onSwapRequested(d.data, channel),
+      builder: (ctx, cand, _) {
+        final content = Container(
+          decoration: cand.isNotEmpty
+              ? BoxDecoration(
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppColors.blue, width: 2),
+                )
+              : null,
+          child: child,
+        );
+        return Draggable<String>(
+          data: channel,
+          feedback: Material(
+            color: AppColors.surface,
+            elevation: 8,
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.swap_horiz, size: 16, color: AppColors.blue),
+                  const SizedBox(width: 6),
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.textPrimary,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          childWhenDragging: Opacity(opacity: 0.45, child: content),
+          child: content,
+        );
+      },
     );
   }
 }

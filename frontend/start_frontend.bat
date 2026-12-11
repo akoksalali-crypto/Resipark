@@ -2,13 +2,19 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 
-set "EXE_PATH=build\windows\x64\runner\Release\resipark.exe"
-
 if /i "%~1"=="--dev" goto :run_dev
-if exist "%EXE_PATH%" (
-    echo Resipark masaustu uygulamasi baslatiliyor...
-    start "" "%EXE_PATH%"
-    exit /b 0
+
+set "EXE_DIR=%~dp0build\windows\x64\runner\Release"
+if exist "%EXE_DIR%\Resipark_lpr.exe" (
+    if exist "%EXE_DIR%\data\app.so" (
+        echo Resipark masaustu uygulamasi baslatiliyor...
+        start "" /D "%EXE_DIR%" "Resipark_lpr.exe"
+        exit /b 0
+    )
+    echo [HATA] Release paketi eksik: data\app.so bulunamadi.
+    echo Lutfen temiz release derlemesi alin: flutter clean ^&^& flutter build windows --release
+    pause
+    exit /b 1
 )
 
 :run_dev

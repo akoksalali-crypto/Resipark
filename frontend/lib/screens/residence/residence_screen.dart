@@ -13,6 +13,7 @@ import '../../widgets/checkout_panel.dart';
 import '../../widgets/notification_center.dart';
 import '../../widgets/pin_dialog.dart';
 import '../../widgets/plate_badge.dart';
+import '../../widgets/vehicle_360_panel.dart';
 import '../admin/blocks_pools_panel.dart';
 import '../admin/comms_shift_panel.dart';
 import '../admin/reports_logs_dialog.dart';
@@ -186,102 +187,26 @@ class _ResidenceScreenState extends State<ResidenceScreen> {
       final prefill = _quickPlateCtrl.text.trim().isNotEmpty
           ? _quickPlateCtrl.text.trim()
           : (p.entryGate.plate ?? '').trim();
-      final plateCtrl = TextEditingController(text: prefill);
-      final noteCtrl = TextEditingController(text: 'Güvenlik manuel giriş onayı');
-      var isForeign = false;
-      String? plateErr;
-
-      void submit(BuildContext ctx, StateSetter setS) {
-        final raw = plateCtrl.text.trim();
-        final clean = isForeign
-            ? raw.toUpperCase()
-            : raw.replaceAll(RegExp(r'[^A-Za-z0-9]'), '').toUpperCase();
-        if (clean.length < 2) {
-          setS(() => plateErr = 'Giriş için geçerli bir plaka girin.');
-          return;
-        }
-        Navigator.of(ctx).pop(true);
-      }
-
-      final ok = await showDialog<bool>(
+      final result = await showDialog<({
+        String plate,
+        bool isForeign,
+        String note,
+        int? visitGroupId,
+        String? visitUnitLabel,
+      })>(
         context: context,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setS) => AlertDialog(
-            title: const Text('Giriş Bariyerini Aç'),
-            content: SizedBox(
-              width: 390,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Plaka girildiğinde araç "İçerideki Araçlar" listesine eklenir, giriş bariyeri açılır ve çıkışta otomatik olarak çıkış yapılır.',
-                    style: TextStyle(color: AppColors.textSecondary, fontSize: 12.5),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: plateCtrl,
-                    autofocus: true,
-                    textCapitalization: TextCapitalization.characters,
-                    decoration: InputDecoration(
-                      labelText: 'Plaka (Zorunlu)',
-                      hintText: 'Örn: 34ABC123',
-                      errorText: plateErr,
-                    ),
-                    onChanged: (_) {
-                      if (plateErr != null) setS(() => plateErr = null);
-                    },
-                    onSubmitted: (_) => submit(ctx, setS),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: noteCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Açıklama / Güvenlik Notu',
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  CheckboxListTile(
-                    contentPadding: EdgeInsets.zero,
-                    value: isForeign,
-                    title: const Text(
-                      'Yabancı / Özel Plaka Formatı',
-                      style: TextStyle(fontSize: 13),
-                    ),
-                    onChanged: (v) => setS(() => isForeign = v == true),
-                  ),
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: const Text('Vazgeç'),
-              ),
-              ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppColors.green,
-                  foregroundColor: AppColors.onAccent,
-                ),
-                onPressed: () => submit(ctx, setS),
-                child: const Text('Girişi Aç & Ekle'),
-              ),
-            ],
-          ),
-        ),
+        builder: (_) => _ManualEntryDialog(initialPlate: prefill, groups: _groups),
       );
-      final plate = plateCtrl.text.trim();
-      final note = noteCtrl.text.trim();
-      plateCtrl.dispose();
-      noteCtrl.dispose();
-      if (ok == true && mounted) {
+      if (result != null && mounted) {
         final entered = await p.manualEntry(
-          plate,
-          isForeignPlate: isForeign,
-          notes: note.isEmpty ? 'Güvenlik manuel giriş onayı' : note,
+          result.plate,
+          isForeignPlate: result.isForeign,
+          notes: result.note.isEmpty ? 'Güvenlik manuel giriş onayı' : result.note,
+          visitGroupId: result.visitGroupId,
+          visitUnitLabel: result.visitUnitLabel,
         );
         if (entered && mounted) {
-          if (_quickPlateCtrl.text.trim().toUpperCase() == plate.toUpperCase()) {
+          if (_quickPlateCtrl.text.trim().toUpperCase() == result.plate.toUpperCase()) {
             _quickPlateCtrl.clear();
           }
           await _loadSummaryData();
@@ -629,6 +554,45 @@ class _ResidenceScreenState extends State<ResidenceScreen> {
                         ),
                       ],
                       const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: () => openVehicle360Modal(context),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppColors.blue,
+                          side: BorderSide(color: AppColors.blue.withValues(alpha: 0.5)),
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        icon: const Icon(Icons.threesixty_rounded, size: 17),
+                        label: const Text(
+                          '360° Delil',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: () => p.toggleDemoMode(
+                          !p.demoEnabled,
+                          cooldownSeconds: p.demoEnabled ? 30 : (p.demoCooldownSeconds ?? 30),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: p.demoEnabled ? AppColors.amber : AppColors.textSecondary,
+                          backgroundColor: p.demoEnabled ? AppColors.amber.withValues(alpha: 0.14) : null,
+                          side: BorderSide(
+                            color: p.demoEnabled ? AppColors.amber : AppColors.border,
+                          ),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                        ),
+                        icon: Icon(
+                          p.demoEnabled ? Icons.science_rounded : Icons.science_outlined,
+                          size: 16,
+                        ),
+                        label: Text(
+                          p.demoEnabled ? 'Demo Açık' : 'Demo',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
                       IconButton(
                         tooltip: 'Bildirim Merkezi',
                         onPressed: p.toggleNotificationOpen,
@@ -646,6 +610,82 @@ class _ResidenceScreenState extends State<ResidenceScreen> {
                     ],
                   ),
                 ),
+
+                if (p.demoEnabled)
+                  Container(
+                    width: double.infinity,
+                    color: AppColors.amber.withValues(alpha: 0.14),
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                    child: Wrap(
+                      spacing: 10,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Icon(Icons.science_rounded, size: 17, color: AppColors.amber),
+                        Text(
+                          'İZOLASYONLU DEMO MODU AKTİF — Gerçek veritabanı ve fotoğraflara yazılmaz',
+                          style: TextStyle(
+                            color: AppColors.amber,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 12,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        const Text(
+                          'Bekleme:',
+                          style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                        ),
+                        ChoiceChip(
+                          label: const Text('15 sn', style: TextStyle(fontSize: 11)),
+                          selected: p.demoCooldownSeconds == 15,
+                          onSelected: (_) => p.toggleDemoMode(true, cooldownSeconds: 15),
+                        ),
+                        ChoiceChip(
+                          label: const Text('30 sn', style: TextStyle(fontSize: 11)),
+                          selected: p.demoCooldownSeconds == 30,
+                          onSelected: (_) => p.toggleDemoMode(true, cooldownSeconds: 30),
+                        ),
+                        ChoiceChip(
+                          label: const Text('Normal', style: TextStyle(fontSize: 11)),
+                          selected: p.demoCooldownSeconds == null,
+                          onSelected: (_) => p.toggleDemoMode(true, cooldownSeconds: null),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => p.toggleDemoMode(false),
+                          icon: const Icon(Icons.close_rounded, size: 15),
+                          label: const Text('Demodan Çık', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                if (p.pendingAttention != null)
+                  Container(
+                    width: double.infinity,
+                    color: AppColors.red.withValues(alpha: 0.12),
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+                    child: Row(
+                      children: [
+                        Icon(Icons.warning_amber_rounded, size: 18, color: AppColors.red),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '${p.pendingAttention!['title'] ?? 'Dikkat'}: ${p.pendingAttention!['message'] ?? ''}',
+                            style: TextStyle(
+                              color: AppColors.red,
+                              fontWeight: FontWeight.w800,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Bildirimi Kapat',
+                          icon: Icon(Icons.close, size: 16, color: AppColors.red),
+                          onPressed: p.dismissPendingAttention,
+                        ),
+                      ],
+                    ),
+                  ),
 
                 if (!p.dbOk)
                   Container(
@@ -721,10 +761,12 @@ class _ResidenceScreenState extends State<ResidenceScreen> {
 
     // Blok bazlı içerideki plaka kümesi (Hızlı Blok Filtresi için)
     final Map<int, Set<String>> blockPlates = {};
+    final Map<int, int> groupToBlock = {};
     for (final g in _groups) {
       final rawBid = g['block_id'];
       if (rawBid == null) continue;
       final bid = toInt(rawBid);
+      groupToBlock[toInt(g['id'])] = bid;
       final set = blockPlates.putIfAbsent(bid, () => <String>{});
       final activePlates = (g['active_plates'] as List? ?? []).whereType<Map>();
       for (final ap in activePlates) {
@@ -748,92 +790,136 @@ class _ResidenceScreenState extends State<ResidenceScreen> {
     final visibleSessions = p.activeSessions.where((s) {
       if (filterPlateSet != null && selectedBlock != null) {
         final hostMatch = (s.guestPassHost ?? '').toLowerCase().contains(selectedBlockName.toLowerCase());
-        if (!filterPlateSet.contains(s.plate) && !hostMatch) {
+        final visitGroupMatch = s.visitGroupId != null && groupToBlock[s.visitGroupId] == _selectedBlockFilterId;
+        final visitLabelMatch = (s.visitUnitLabel ?? '').toLowerCase().contains(selectedBlockName.toLowerCase());
+        if (!filterPlateSet.contains(s.plate) && !hostMatch && !visitGroupMatch && !visitLabelMatch) {
           return false;
         }
       }
       if (queryRaw.isNotEmpty) {
         final hostLower = (s.guestPassHost ?? '').toLowerCase();
-        if (!s.plate.contains(queryNorm) && !hostLower.contains(queryLower)) {
+        final visitLower = (s.visitUnitLabel ?? '').toLowerCase();
+        if (!s.plate.contains(queryNorm) && !hostLower.contains(queryLower) && !visitLower.contains(queryLower)) {
           return false;
         }
       }
       return true;
     }).toList();
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // Sol Kolon (%60): Canlı Kameralar + Hızlı Kapı & Bariyer Kontrolü
-        Expanded(
-          flex: 60,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Expanded(
-                flex: 58,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(
-                      child: EntryCameraCard(
-                        showManualBarrierButton: false,
-                        showManualEntryButton: false,
-                      ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= 1320;
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Sol Kolon: Canlı Kameralar + Hızlı Kapı & Bariyer Kontrolü
+            Expanded(
+              flex: isWide ? 52 : 60,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    flex: 58,
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: p.swapEntryExitCards
+                          ? const [
+                              Expanded(
+                                child: ExitCameraCard(
+                                  showManualBarrierButton: false,
+                                ),
+                              ),
+                              SizedBox(width: 12),
+                              Expanded(
+                                child: EntryCameraCard(
+                                  showManualBarrierButton: false,
+                                  showManualEntryButton: false,
+                                ),
+                              ),
+                            ]
+                          : const [
+                              Expanded(
+                                child: EntryCameraCard(
+                                  showManualBarrierButton: false,
+                                  showManualEntryButton: false,
+                                ),
+                              ),
+                              SizedBox(width: 12),
+                              Expanded(
+                                child: ExitCameraCard(
+                                  showManualBarrierButton: false,
+                                ),
+                              ),
+                            ],
                     ),
-                    SizedBox(width: 12),
-                    Expanded(
-                      child: ExitCameraCard(
-                        showManualBarrierButton: false,
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(height: 12),
+                  Expanded(
+                    flex: 42,
+                    child: hasExitAction
+                        ? const CheckoutPanel()
+                        : _buildQuickGateControlCard(p),
+                  ),
+                ],
               ),
-              const SizedBox(height: 12),
-              Expanded(
-                flex: 42,
-                child: hasExitAction
-                    ? const CheckoutPanel()
-                    : _buildQuickGateControlCard(p),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(width: 12),
+            ),
+            const SizedBox(width: 12),
 
-        // Sağ Kolon (%40): Blok Doluluk Özeti + Site İçindeki Araçlar / Son Hareketler
-        Expanded(
-          flex: 40,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Expanded(
-                flex: 38,
-                child: _buildBlocksSummaryCard(),
+            // Sağ Kolon: Blok Doluluk Özeti + Site İçindeki Araçlar / Son Hareketler
+            Expanded(
+              flex: isWide ? 48 : 40,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    flex: 38,
+                    child: _buildBlocksSummaryCard(),
+                  ),
+                  const SizedBox(height: 12),
+                  Expanded(
+                    flex: 62,
+                    child: isWide
+                        ? Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(
+                                flex: 54,
+                                child: _buildResidentVehiclesCard(
+                                  p,
+                                  visibleSessions: visibleSessions,
+                                  selectedBlockName: selectedBlockName,
+                                  showToggleHeader: false,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              const Expanded(
+                                flex: 46,
+                                child: RecentEventsCard(),
+                              ),
+                            ],
+                          )
+                        : (_showRecentEvents
+                            ? Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  _buildRightToggleHeader(p.activeSessions.length),
+                                  const SizedBox(height: 6),
+                                  const Expanded(child: RecentEventsCard()),
+                                ],
+                              )
+                            : _buildResidentVehiclesCard(
+                                p,
+                                visibleSessions: visibleSessions,
+                                selectedBlockName: selectedBlockName,
+                                showToggleHeader: true,
+                              )),
+                  ),
+                ],
               ),
-              const SizedBox(height: 12),
-              Expanded(
-                flex: 62,
-                child: _showRecentEvents
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          _buildRightToggleHeader(p.activeSessions.length),
-                          const SizedBox(height: 6),
-                          const Expanded(child: RecentEventsCard()),
-                        ],
-                      )
-                    : _buildResidentVehiclesCard(
-                        p,
-                        visibleSessions: visibleSessions,
-                        selectedBlockName: selectedBlockName,
-                      ),
-              ),
-            ],
-          ),
-        ),
-      ],
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -1137,8 +1223,10 @@ class _ResidenceScreenState extends State<ResidenceScreen> {
     ParkingProvider p, {
     required List<ActiveSession> visibleSessions,
     required String selectedBlockName,
+    bool showToggleHeader = true,
   }) {
     return Card(
+      clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(color: AppColors.border),
@@ -1146,10 +1234,34 @@ class _ResidenceScreenState extends State<ResidenceScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
-            child: _buildRightToggleHeader(p.activeSessions.length),
-          ),
+          if (showToggleHeader)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
+              child: _buildRightToggleHeader(p.activeSessions.length),
+            )
+          else ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: AppColors.surfaceAlt,
+                border: Border(bottom: BorderSide(color: AppColors.border)),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.directions_car_outlined, color: AppColors.green, size: 17),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'İçerideki Araçlar (${p.activeSessions.length})',
+                      style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 6),
+          ],
           Padding(
             padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
             child: TextField(
@@ -1200,16 +1312,19 @@ class _ResidenceScreenState extends State<ResidenceScreen> {
                     separatorBuilder: (_, _) => const SizedBox(height: 7),
                     itemBuilder: (_, i) {
                       final s = visibleSessions[i];
+                      final visitLabel = (s.visitUnitLabel ?? '').trim();
                       final badgeLabel = s.isSubscriber
                           ? 'Sakin'
                           : (s.hasGuestPass
                               ? (s.guestPassHost?.isNotEmpty == true
                                   ? 'Misafir • ${s.guestPassHost}'
                                   : 'Misafir')
-                              : 'Kayıtsız');
+                              : (visitLabel.isNotEmpty ? 'Kayıtsız • $visitLabel' : 'Kayıtsız'));
                       final badgeColor = s.isSubscriber
                           ? AppColors.green
-                          : (s.hasGuestPass ? AppColors.amber : AppColors.textSecondary);
+                          : (s.hasGuestPass
+                              ? AppColors.amber
+                              : (visitLabel.isNotEmpty ? AppColors.blue : AppColors.textSecondary));
                       return InkWell(
                         borderRadius: BorderRadius.circular(10),
                         onTap: () => p.selectActiveSession(s),
@@ -1253,6 +1368,19 @@ class _ResidenceScreenState extends State<ResidenceScreen> {
                                   fontSize: 11,
                                   fontWeight: FontWeight.w600,
                                   color: AppColors.textSecondary,
+                                ),
+                              ),
+                              const SizedBox(width: 2),
+                              IconButton(
+                                tooltip: '360° Delil Görünümü',
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                                icon: Icon(Icons.threesixty_rounded, size: 16, color: AppColors.blue),
+                                onPressed: () => openVehicle360Modal(
+                                  context,
+                                  initialSessionId: s.id,
+                                  initialPlate: s.plate,
                                 ),
                               ),
                             ],
@@ -1940,6 +2068,182 @@ class _QuickResidenceGuestDialogState extends State<_QuickResidenceGuestDialog> 
         ElevatedButton(
           onPressed: _saving ? null : _submit,
           child: Text(_saving ? 'Kaydediliyor...' : 'Tanımla'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ManualEntryDialog extends StatefulWidget {
+  final String initialPlate;
+  final List<Map<String, dynamic>> groups;
+
+  const _ManualEntryDialog({
+    required this.initialPlate,
+    required this.groups,
+  });
+
+  @override
+  State<_ManualEntryDialog> createState() => _ManualEntryDialogState();
+}
+
+class _ManualEntryDialogState extends State<_ManualEntryDialog> {
+  late final TextEditingController _plateCtrl;
+  final TextEditingController _noteCtrl =
+      TextEditingController(text: 'Güvenlik manuel giriş onayı');
+  final TextEditingController _customUnitCtrl = TextEditingController();
+  int? _selectedVisitGroupId;
+  bool _isForeign = false;
+  String? _plateErr;
+
+  @override
+  void initState() {
+    super.initState();
+    _plateCtrl = TextEditingController(text: widget.initialPlate);
+  }
+
+  @override
+  void dispose() {
+    _plateCtrl.dispose();
+    _noteCtrl.dispose();
+    _customUnitCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final raw = _plateCtrl.text.trim();
+    final clean = _isForeign
+        ? raw.toUpperCase()
+        : raw.replaceAll(RegExp(r'[^A-Za-z0-9]'), '').toUpperCase();
+    if (clean.length < 2) {
+      setState(() => _plateErr = 'Giriş için geçerli bir plaka girin.');
+      return;
+    }
+    final selectedGroup = _selectedVisitGroupId != null
+        ? widget.groups.where((g) => toInt(g['id']) == _selectedVisitGroupId).firstOrNull
+        : null;
+    final label = selectedGroup != null
+        ? '${selectedGroup['name'] ?? ''}'.trim()
+        : _customUnitCtrl.text.trim();
+    Navigator.of(context).pop((
+      plate: raw,
+      isForeign: _isForeign,
+      note: _noteCtrl.text.trim(),
+      visitGroupId: _selectedVisitGroupId,
+      visitUnitLabel: label.isEmpty ? null : label,
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Giriş Bariyerini Aç'),
+      content: SizedBox(
+        width: 390,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Plaka girildiğinde araç "İçerideki Araçlar" listesine eklenir, giriş bariyeri açılır ve çıkışta otomatik olarak çıkış yapılır.',
+                style: TextStyle(color: AppColors.textSecondary, fontSize: 12.5),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _plateCtrl,
+                autofocus: true,
+                textCapitalization: TextCapitalization.characters,
+                decoration: InputDecoration(
+                  labelText: 'Plaka (Zorunlu)',
+                  hintText: 'Örn: 34ABC123',
+                  errorText: _plateErr,
+                ),
+                onChanged: (_) {
+                  if (_plateErr != null) setState(() => _plateErr = null);
+                },
+                onSubmitted: (_) => _submit(),
+              ),
+              const SizedBox(height: 10),
+              if (widget.groups.isNotEmpty) ...[
+                InputDecorator(
+                  decoration: const InputDecoration(
+                    labelText: 'Gidilecek Birim / Daire (Opsiyonel)',
+                    isDense: true,
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<int?>(
+                      isDense: true,
+                      isExpanded: true,
+                      value: _selectedVisitGroupId,
+                      items: [
+                        const DropdownMenuItem<int?>(
+                          value: null,
+                          child: Text('Belirtilmedi / Serbest Yaz'),
+                        ),
+                        ...widget.groups.map(
+                          (g) => DropdownMenuItem<int?>(
+                            value: toInt(g['id']),
+                            child: Text('${g['name'] ?? ''}'),
+                          ),
+                        ),
+                      ],
+                      onChanged: (v) => setState(() => _selectedVisitGroupId = v),
+                    ),
+                  ),
+                ),
+                if (_selectedVisitGroupId == null) ...[
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _customUnitCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Birim / Daire (Opsiyonel)',
+                      hintText: 'Örn: A Blok - Daire 5 veya Yönetim',
+                      isDense: true,
+                    ),
+                  ),
+                ],
+              ] else
+                TextField(
+                  controller: _customUnitCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Gidilecek Birim / Daire (Opsiyonel)',
+                    hintText: 'Örn: A Blok - Daire 5',
+                  ),
+                ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _noteCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Açıklama / Güvenlik Notu',
+                ),
+              ),
+              const SizedBox(height: 4),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _isForeign,
+                title: const Text(
+                  'Yabancı / Özel Plaka Formatı',
+                  style: TextStyle(fontSize: 13),
+                ),
+                onChanged: (v) => setState(() => _isForeign = v == true),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Vazgeç'),
+        ),
+        ElevatedButton(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppColors.green,
+            foregroundColor: AppColors.onAccent,
+          ),
+          onPressed: _submit,
+          child: const Text('Girişi Aç & Ekle'),
         ),
       ],
     );

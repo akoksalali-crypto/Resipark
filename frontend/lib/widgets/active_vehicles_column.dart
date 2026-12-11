@@ -6,6 +6,7 @@ import '../core/theme.dart';
 import '../models/models.dart';
 import '../state/parking_provider.dart';
 import 'plate_badge.dart';
+import 'vehicle_360_panel.dart';
 
 /// Sağ kolon sarmalayıcısı (geriye dönük uyumluluk): İçerideki Araçlar & Son Hareketler.
 class ActiveVehiclesColumn extends StatelessWidget {
@@ -257,7 +258,7 @@ class RecentEventsCard extends StatelessWidget {
                               fontFamily: 'Consolas',
                             ),
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                             decoration: BoxDecoration(
@@ -274,7 +275,7 @@ class RecentEventsCard extends StatelessWidget {
                               ),
                             ),
                           ),
-                          const SizedBox(width: 8),
+                          const SizedBox(width: 6),
                           Text(
                             plate != null && plate.isNotEmpty ? plateDisplay(plate) : '-',
                             style: const TextStyle(
@@ -283,13 +284,18 @@ class RecentEventsCard extends StatelessWidget {
                               fontFamily: 'Consolas',
                             ),
                           ),
-                          const Spacer(),
-                          Text(
-                            sourceLabels[source] ?? source,
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: isManual ? FontWeight.w700 : FontWeight.w500,
-                              color: isManual ? AppColors.red : AppColors.textSecondary,
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              sourceLabels[source] ?? source,
+                              textAlign: TextAlign.right,
+                              overflow: TextOverflow.ellipsis,
+                              maxLines: 1,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: isManual ? FontWeight.w700 : FontWeight.w500,
+                                color: isManual ? AppColors.red : AppColors.textSecondary,
+                              ),
                             ),
                           ),
                         ],
@@ -501,6 +507,16 @@ class _ActiveVehicleTile extends StatelessWidget {
                 ),
               ],
               const SizedBox(width: 4),
+              IconButton(
+                tooltip: '360° Delil Görünümü',
+                visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.threesixty_rounded, size: 16, color: AppColors.blue),
+                onPressed: () => openVehicle360Modal(
+                  context,
+                  initialSessionId: session.id,
+                  initialPlate: session.plate,
+                ),
+              ),
               IconButton(
                 tooltip: 'Oturumu iptal et',
                 visualDensity: VisualDensity.compact,

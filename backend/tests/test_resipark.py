@@ -220,3 +220,369 @@ def test_resipark_indefinite_residents_bulk_plates_and_toggle_active():
             assert t_on.json()["is_active"] is True
         finally:
             _cleanup(plates, group_ids, sub_ids, [])
+
+
+def test_resipark_foreign_plates_for_apartments_and_group_members():
+    plates = ["MAB1234", "CB4521KT", "BOAB1234", "ZH123456"]
+    group_ids: list[int] = []
+    sub_ids: list[int] = []
+    _cleanup(plates, [], [], [])
+
+    with TestClient(app) as c:
+        login = c.post("/api/auth/verify-pin", json={"pin": "2411"})
+        assert login.status_code == 200
+        hdr = {"X-Admin-Token": login.json()["token"]}
+
+        try:
+            gr = c.post(
+                "/api/groups",
+                json={
+                    "name": "Yabancı Plaka Daire 9",
+                    "group_type": "RESIDENCE_UNIT",
+                    "max_concurrent_vehicles": 3,
+                    "overflow_policy": "BLOCK_ENTRY",
+                },
+                headers=hdr,
+            )
+            assert gr.status_code == 200
+            gid = int(gr.json()["id"])
+            group_ids.append(gid)
+
+            today = now_local().date()
+            sr = c.post(
+                "/api/admin/subscribers",
+                json={
+                    "plate_number": "BO AB 1234",
+                    "owner_name": "Hans Muller",
+                    "phone": "05550001122",
+                    "start_date": today.isoformat(),
+                    "end_date": "2099-12-31",
+                    "is_indefinite": True,
+                    "is_active": True,
+                    "max_concurrent_vehicles": 1,
+                    "group_id": gid,
+                },
+                headers=hdr,
+            )
+            assert sr.status_code == 200, sr.text
+            sub_data = sr.json()
+            assert sub_data["plate_number"] == "BOAB1234"
+            assert sub_data["is_foreign_plate"] is True
+            sub_id = int(sub_data["id"])
+            sub_ids.append(sub_id)
+
+            ex_res = c.post(
+                f"/api/admin/subscribers/{sub_id}/plates",
+                json={"plate_number": "DE M AB 1234", "plate_type": "SECONDARY"},
+                headers=hdr,
+            )
+            assert ex_res.status_code == 200, ex_res.text
+            assert ex_res.json()["plate_number"] == "MAB1234"
+            assert ex_res.json()["is_foreign_plate"] is True
+
+            bulk = c.post(
+                f"/api/groups/{gid}/bulk-plates",
+                json={
+                    "plates_text": "BG CB 4521 KT\nCH ZH 123456\nAB\n--",
+                    "is_indefinite": True,
+                },
+                headers=hdr,
+            )
+            assert bulk.status_code == 200, bulk.text
+            bdata = bulk.json()
+            assert bdata["created"] == 2
+            assert bdata["invalid"] == ["AB", "--"]
+            members = bdata["group"]["members"]
+            member_plates = {m["plate_number"]: m for m in members}
+            assert "CB4521KT" in member_plates
+            assert "ZH123456" in member_plates
+            assert member_plates["CB4521KT"]["is_foreign_plate"] is True
+            assert member_plates["BOAB1234"]["extra_plates"][0]["plate_number"] == "MAB1234"
+            sub_ids.extend(int(m["id"]) for m in members if int(m["id"]) not in sub_ids)
+
+            bad = c.post(
+                "/api/admin/subscribers",
+                json={
+                    "plate_number": "AB",
+                    "owner_name": "Kısa",
+                    "start_date": today.isoformat(),
+                    "end_date": "2099-12-31",
+                    "is_indefinite": True,
+                },
+                headers=hdr,
+            )
+            assert bad.status_code == 422
+
+            e_for = ctx.service.handle_detection(
+                "ENTRY", "BG CB 4521 KT", 0.99, source="TEST", ignore_cooldown=True
+            )
+            assert e_for["status"] == "ENTRY_OPENED"
+
+            groups = c.get("/api/groups").json()
+            grp_match = next(g for g in groups if int(g["id"]) == gid)
+            assert any(m["plate_number"] == "BOAB1234" and len(m["extra_plates"]) == 1 for m in grp_match["members"])
+        finally:
+            _cleanup(plates, group_ids, sub_ids, [])
+
+
+def test_resipark_block_quota_update_propagates_to_existing_units():
+    group_ids: list[int] = []
+    block_ids: list[int] = []
+
+    with TestClient(app) as c:
+        login = c.post("/api/auth/verify-pin", json={"pin": "2411"})
+        assert login.status_code == 200
+        hdr = {"X-Admin-Token": login.json()["token"]}
+
+        try:
+            blk = c.post(
+                "/api/blocks",
+                json={
+                    "name": "B Blok Test",
+                    "block_type": "RESIDENCE",
+                    "default_quota": 2,
+                    "default_overflow_policy": "BLOCK_ENTRY",
+                },
+                headers=hdr,
+            )
+            assert blk.status_code == 200, blk.text
+            bid = int(blk.json()["id"])
+            block_ids.append(bid)
+
+            bulk = c.post(
+                f"/api/blocks/{bid}/bulk-units",
+                json={"prefix": "Daire", "start_no": 1, "end_no": 3},
+                headers=hdr,
+            )
+            assert bulk.status_code == 200, bulk.text
+            units = c.get(f"/api/groups?block_id={bid}").json()
+            assert len(units) == 3
+            group_ids.extend(int(u["id"]) for u in units)
+            assert all(u["max_concurrent_vehicles"] == 2 for u in units)
+
+            blocks_before = c.get("/api/blocks").json()
+            b_before = next(b for b in blocks_before if int(b["id"]) == bid)
+            assert b_before["total_quota"] == 6
+
+            upd_sync = c.put(
+                f"/api/blocks/{bid}",
+                json={
+                    "name": "B Blok Test",
+                    "block_type": "RESIDENCE",
+                    "default_quota": 1,
+                    "default_overflow_policy": "BLOCK_ENTRY",
+                },
+                headers=hdr,
+            )
+            assert upd_sync.status_code == 200, upd_sync.text
+            assert upd_sync.json()["default_quota"] == 1
+            assert upd_sync.json()["total_quota"] == 3
+
+            units_after = c.get(f"/api/groups?block_id={bid}").json()
+            assert all(u["max_concurrent_vehicles"] == 1 for u in units_after)
+
+            upd_nosync = c.put(
+                f"/api/blocks/{bid}",
+                json={
+                    "name": "B Blok Test",
+                    "block_type": "RESIDENCE",
+                    "default_quota": 3,
+                    "default_overflow_policy": "BLOCK_ENTRY",
+                    "apply_to_existing_units": False,
+                },
+                headers=hdr,
+            )
+            assert upd_nosync.status_code == 200, upd_nosync.text
+            assert upd_nosync.json()["default_quota"] == 3
+            assert upd_nosync.json()["total_quota"] == 3
+
+            units_kept = c.get(f"/api/groups?block_id={bid}").json()
+            assert all(u["max_concurrent_vehicles"] == 1 for u in units_kept)
+        finally:
+            _cleanup([], group_ids, [], block_ids)
+
+
+def test_resipark_zero_quota_apartment_blocks_entry_and_updates_block_total():
+    plates = ["34ZER01"]
+    group_ids: list[int] = []
+    sub_ids: list[int] = []
+    block_ids: list[int] = []
+    _cleanup(plates, [], [], [])
+
+    with TestClient(app) as c:
+        login = c.post("/api/auth/verify-pin", json={"pin": "2411"})
+        assert login.status_code == 200
+        hdr = {"X-Admin-Token": login.json()["token"]}
+
+        try:
+            blk = c.post(
+                "/api/blocks",
+                json={
+                    "name": "C Blok Sıfır",
+                    "block_type": "RESIDENCE",
+                    "default_quota": 1,
+                    "default_overflow_policy": "BLOCK_ENTRY",
+                },
+                headers=hdr,
+            )
+            assert blk.status_code == 200, blk.text
+            bid = int(blk.json()["id"])
+            block_ids.append(bid)
+
+            gr = c.post(
+                "/api/groups",
+                json={
+                    "name": "C Blok - Daire 1",
+                    "block_id": bid,
+                    "unit_no": "Daire 1",
+                    "group_type": "RESIDENCE_UNIT",
+                    "max_concurrent_vehicles": 0,
+                    "overflow_policy": "BLOCK_ENTRY",
+                },
+                headers=hdr,
+            )
+            assert gr.status_code == 200, gr.text
+            assert gr.json()["max_concurrent_vehicles"] == 0
+            gid = int(gr.json()["id"])
+            group_ids.append(gid)
+
+            blocks_list = c.get("/api/blocks").json()
+            b_item = next(b for b in blocks_list if int(b["id"]) == bid)
+            assert b_item["total_quota"] == 0
+
+            today = now_local().date()
+            sr = c.post(
+                "/api/admin/subscribers",
+                json={
+                    "plate_number": "34ZER01",
+                    "owner_name": "Zero Kota Sakin",
+                    "start_date": today.isoformat(),
+                    "end_date": "2099-12-31",
+                    "is_indefinite": True,
+                    "is_active": True,
+                    "group_id": gid,
+                },
+                headers=hdr,
+            )
+            assert sr.status_code == 200, sr.text
+            sub_ids.append(int(sr.json()["id"]))
+
+            blocked = ctx.service.handle_detection(
+                "ENTRY", "34ZER01", 0.99, source="TEST", ignore_cooldown=True
+            )
+            assert blocked["status"] == "ENTRY_BLOCKED_POOL_QUOTA"
+            assert blocked["max_concurrent"] == 0
+            assert blocked["active_count"] == 0
+
+            bulk = c.post(
+                f"/api/blocks/{bid}/bulk-units",
+                json={"prefix": "Daire", "start_no": 2, "end_no": 3, "max_concurrent_vehicles": 0},
+                headers=hdr,
+            )
+            assert bulk.status_code == 200, bulk.text
+            units = c.get(f"/api/groups?block_id={bid}").json()
+            group_ids.extend(int(u["id"]) for u in units if int(u["id"]) not in group_ids)
+            assert all(u["max_concurrent_vehicles"] == 0 for u in units)
+
+            upd_zero = c.put(
+                f"/api/blocks/{bid}",
+                json={
+                    "name": "C Blok Sıfır",
+                    "block_type": "RESIDENCE",
+                    "default_quota": 0,
+                    "default_overflow_policy": "BLOCK_ENTRY",
+                },
+                headers=hdr,
+            )
+            assert upd_zero.status_code == 200, upd_zero.text
+            assert upd_zero.json()["default_quota"] == 0
+            assert upd_zero.json()["total_quota"] == 0
+        finally:
+            _cleanup(plates, group_ids, sub_ids, block_ids)
+
+
+def test_resipark_unregistered_entry_optional_visit_unit():
+    plates = ["34UNR101", "34UNR102", "34UNR103", "34UNR104"]
+    group_ids: list[int] = []
+    _cleanup(plates, [], [], [])
+
+    with TestClient(app) as c:
+        login = c.post("/api/auth/verify-pin", json={"pin": "2411"})
+        assert login.status_code == 200
+        hdr = {"X-Admin-Token": login.json()["token"]}
+
+        try:
+            gr = c.post(
+                "/api/groups",
+                json={
+                    "name": "A Blok - Daire 5",
+                    "group_type": "RESIDENCE_UNIT",
+                    "max_concurrent_vehicles": 1,
+                    "overflow_policy": "BLOCK_ENTRY",
+                },
+                headers=hdr,
+            )
+            assert gr.status_code == 200, gr.text
+            gid = int(gr.json()["id"])
+            group_ids.append(gid)
+
+            # 1) Birim ID ile (etiket otomatik çözümlenir)
+            r1 = c.post(
+                "/api/parking/entry/manual",
+                json={"plate": "34UNR101", "visit_group_id": gid},
+            )
+            assert r1.status_code == 200, r1.text
+            s1 = r1.json()["session"]
+            assert s1["visit_group_id"] == gid
+            assert s1["visit_unit_label"] == "A Blok - Daire 5"
+
+            # 2) Yalnızca serbest metin birim adı ile
+            r2 = c.post(
+                "/api/parking/entry/manual",
+                json={"plate": "34UNR102", "visit_unit_label": "Yönetim Ofisi"},
+            )
+            assert r2.status_code == 200, r2.text
+            s2 = r2.json()["session"]
+            assert s2["visit_group_id"] is None
+            assert s2["visit_unit_label"] == "Yönetim Ofisi"
+
+            # 3) Opsiyonel: birim girilmeden giriş
+            r3 = c.post("/api/parking/entry/manual", json={"plate": "34UNR103"})
+            assert r3.status_code == 200, r3.text
+            s3 = r3.json()["session"]
+            assert s3["visit_group_id"] is None
+            assert s3["visit_unit_label"] is None
+
+            # 4) Engellenen kayıtsız araç -> /api/barrier/ENTRY/open ile birim seçilerek içeri alma
+            blk = ctx.service.handle_detection(
+                "ENTRY", "34UNR104", 0.99, source="TEST", ignore_cooldown=True
+            )
+            assert blk["status"] == "ENTRY_BLOCKED_UNREGISTERED"
+            admit = c.post(
+                "/api/barrier/ENTRY/open",
+                json={"visit_group_id": gid, "notes": "Kurye girişi"},
+            )
+            assert admit.status_code == 200, admit.text
+            s4 = admit.json()["session"]
+            assert s4["plate_number"] == "34UNR104"
+            assert s4["visit_group_id"] == gid
+            assert s4["visit_unit_label"] == "A Blok - Daire 5"
+
+            active = c.get("/api/parking/active").json()
+            by_plate = {row["plate_number"]: row for row in active}
+            assert by_plate["34UNR101"]["visit_unit_label"] == "A Blok - Daire 5"
+            assert by_plate["34UNR102"]["visit_unit_label"] == "Yönetim Ofisi"
+            assert by_plate["34UNR103"]["visit_unit_label"] is None
+
+            hist = c.get("/api/admin/sessions", headers=hdr).json()
+            h_by_plate = {row["plate_number"]: row for row in hist}
+            assert h_by_plate["34UNR101"]["visit_unit_label"] == "A Blok - Daire 5"
+            assert h_by_plate["34UNR104"]["visit_group_id"] == gid
+
+            logs = c.get("/api/admin/barrier-logs", headers=hdr).json()
+            assert any(
+                l.get("plate_number") == "34UNR101" and "A Blok - Daire 5" in (l.get("notes") or "")
+                for l in logs
+            )
+        finally:
+            _cleanup(plates, group_ids, [], [])

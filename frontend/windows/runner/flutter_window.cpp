@@ -121,6 +121,11 @@ bool FlutterWindow::OnCreate() {
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
+    if (!start_fullscreen_) {
+      if (HWND hwnd = GetHandle()) {
+        ::ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+      }
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -144,6 +149,12 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) &&
+      wparam == VK_F11 && (lparam & (1LL << 30)) == 0) {
+    SetFullscreen(!is_fullscreen_);
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =
@@ -155,12 +166,6 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
-    case WM_KEYDOWN:
-      if (wparam == VK_F11) {
-        SetFullscreen(!is_fullscreen_);
-        return 0;
-      }
-      break;
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;

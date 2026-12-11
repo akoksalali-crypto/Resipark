@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import html
 import logging
 import threading
 import time
@@ -10,7 +11,7 @@ from datetime import date
 from typing import Literal, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
 
@@ -23,10 +24,11 @@ from database import db
 from state import ctx
 
 router = APIRouter(prefix="/api", tags=["parking"])
+root_router = APIRouter(tags=["evidence"])
 log = logging.getLogger("smartpark.api")
 
 Gate = Literal["ENTRY", "EXIT"]
-CameraChannel = Literal["ENTRY", "EXIT", "ENTRY_REAR", "EXIT_REAR"]
+CameraChannel = Literal["ENTRY", "EXIT", "ENTRY_REAR", "EXIT_REAR", "SIDE_LEFT", "SIDE_RIGHT"]
 
 
 def _svc():
@@ -80,6 +82,13 @@ class ManualEntryRequest(BaseModel):
     is_foreign_plate: Optional[bool] = None
     key_slot: Optional[str] = Field(None, max_length=30)
     notes: Optional[str] = Field(None, max_length=255)
+    visit_group_id: Optional[int] = Field(default=None, ge=1)
+    visit_unit_label: Optional[str] = Field(default=None, max_length=120)
+
+
+class EvidenceCaptureRequest(BaseModel):
+    scope: Literal["SIDE", "ALL"] = "SIDE"
+    gate: Optional[Literal["ENTRY", "EXIT"]] = None
 
 
 class AssignSubstituteRequest(BaseModel):
@@ -92,6 +101,8 @@ class AssignSubstituteRequest(BaseModel):
 class BarrierOpenRequest(BaseModel):
     plate_number: Optional[str] = None
     notes: Optional[str] = Field(None, max_length=200)
+    visit_group_id: Optional[int] = Field(default=None, ge=1)
+    visit_unit_label: Optional[str] = Field(default=None, max_length=120)
 
 
 class SimulatePlateRequest(BaseModel):
@@ -155,6 +166,8 @@ def manual_entry(req: ManualEntryRequest):
         allow_foreign=bool(req.allow_foreign or req.is_foreign_plate),
         key_slot=req.key_slot,
         notes=req.notes,
+        visit_group_id=req.visit_group_id,
+        visit_unit_label=req.visit_unit_label,
     )
 
 
@@ -265,7 +278,14 @@ def cancel(session_id: int):
 @router.post("/barrier/{gate}/open")
 def open_barrier(gate: Gate, req: BarrierOpenRequest | None = None):
     req = req or BarrierOpenRequest()
-    return _wrap(_svc().manual_open, gate, req.plate_number, req.notes)
+    return _wrap(
+        _svc().manual_open,
+        gate,
+        req.plate_number,
+        req.notes,
+        visit_group_id=req.visit_group_id,
+        visit_unit_label=req.visit_unit_label,
+    )
 
 
 # ----------------------------------------------------------------- kamera
@@ -304,6 +324,16 @@ def stream(gate: CameraChannel, fps: float = Query(8, ge=1, le=25)):
     return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 
+@router.post("/cameras/{gate}/trigger-read")
+async def trigger_camera_read(gate: CameraChannel):
+    worker = ctx.cameras.get(gate) if ctx.cameras else None
+    if worker is None:
+        raise HTTPException(404, "Kamera bulunamadı")
+    from starlette.concurrency import run_in_threadpool
+
+    return await run_in_threadpool(worker.trigger_read_now)
+
+
 # ----------------------------------------------------------------- test / simülasyon
 @router.post("/test/simulate-plate", tags=["test"])
 def simulate_plate(req: SimulatePlateRequest):
@@ -336,6 +366,119 @@ def simulate_plate(req: SimulatePlateRequest):
         ignore_cooldown=req.ignore_cooldown, camera_role=req.camera_role, allow_foreign=is_foreign,
         country_code=detected_cc,
     )
+
+
+@router.get("/parking/evidence/sessions")
+def evidence_sessions(
+    plate: Optional[str] = None,
+    status: Optional[str] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    limit: int = Query(100, ge=1, le=300),
+):
+    return _wrap(_svc().evidence_sessions, plate, status, start_date, end_date, limit)
+
+
+@router.get("/parking/evidence/sessions/{session_id}")
+def evidence_session_detail(session_id: int):
+    return _wrap(_svc().evidence_session_detail, session_id)
+
+
+@router.post("/parking/evidence/sessions/{session_id}/capture")
+def capture_session_evidence(session_id: int, req: EvidenceCaptureRequest | None = None):
+    req = req or EvidenceCaptureRequest()
+    return _wrap(_svc().capture_session_evidence, session_id, req.scope, req.gate)
+
+
+def _fmt_ev_dt(val) -> str:
+    if not val:
+        return "-"
+    try:
+        return val.strftime("%d.%m.%Y %H:%M:%S")
+    except Exception:  # noqa: BLE001
+        return html.escape(str(val))
+
+
+@root_router.get("/evidence/{session_id}", response_class=HTMLResponse)
+def evidence_printable_report(session_id: int):
+    """360° Araç Giriş-Çıkış Delil Tutanağı (yazdırılabilir A4 HTML sayfası)."""
+    try:
+        sess = _svc().evidence_session_detail(session_id)
+    except ServiceError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+
+    plate_disp = html.escape(str(sess.get("plate_display") or sess.get("plate_number") or "-"))
+    status_lbl = {"ACTIVE": "İçeride", "COMPLETED": "Çıkış Yapıldı", "CANCELLED": "İptal"}.get(
+        str(sess.get("status") or ""), str(sess.get("status") or "")
+    )
+    site_title = html.escape((settings.get("receipt_header", "Resipark Site & Rezidans") or "Resipark").strip())
+
+    def _card(title: str, path: Optional[str]) -> str:
+        if path:
+            safe_path = html.escape(str(path).lstrip("/"), quote=True)
+            body = f'<img src="/captures/{safe_path}" alt="{html.escape(title)}" />'
+        else:
+            body = '<div class="empty">Görüntü yok</div>'
+        return f'<div class="photo-card"><div class="photo-title">{html.escape(title)}</div>{body}</div>'
+
+    entry_cards = "".join([
+        _card("Giriş Ön", sess.get("entry_image_path")),
+        _card("Giriş Arka", sess.get("entry_rear_image_path")),
+        _card("Giriş Sol Yan", sess.get("entry_left_image_path")),
+        _card("Giriş Sağ Yan", sess.get("entry_right_image_path")),
+    ])
+    exit_cards = "".join([
+        _card("Çıkış Ön", sess.get("exit_image_path")),
+        _card("Çıkış Arka", sess.get("exit_rear_image_path")),
+        _card("Çıkış Sol Yan", sess.get("exit_left_image_path")),
+        _card("Çıkış Sağ Yan", sess.get("exit_right_image_path")),
+    ])
+
+    doc = f"""<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <title>360° Araç Delil Tutanağı - {plate_disp}</title>
+  <style>
+    @page {{ size: A4; margin: 12mm; }}
+    body {{ font-family: "Segoe UI", system-ui, sans-serif; color: #0f172a; margin: 0; padding: 18px; background: #fff; }}
+    .hdr {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 14px; }}
+    .hdr h1 {{ margin: 0; font-size: 19px; }}
+    .hdr .sub {{ color: #475569; font-size: 12px; margin-top: 2px; }}
+    .btn-print {{ padding: 8px 16px; background: #0f172a; color: #fff; border: none; border-radius: 6px; font-weight: 700; cursor: pointer; }}
+    .meta {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; font-size: 12.5px; }}
+    .meta div {{ background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; }}
+    .meta b {{ display: block; font-size: 11px; color: #475569; margin-bottom: 2px; }}
+    h2 {{ font-size: 14px; margin: 14px 0 8px; padding-left: 8px; border-left: 4px solid #0284c7; }}
+    .grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }}
+    .photo-card {{ border: 1px solid #cbd5e1; border-radius: 8px; overflow: hidden; background: #f8fafc; }}
+    .photo-title {{ font-size: 11.5px; font-weight: 700; padding: 6px 10px; background: #e2e8f0; color: #0f172a; }}
+    .photo-card img {{ width: 100%; height: 175px; object-fit: contain; background: #020617; display: block; }}
+    .empty {{ height: 175px; display: flex; align-items: center; justify-content: center; color: #64748b; font-size: 12px; }}
+    @media print {{ .btn-print {{ display: none; }} body {{ padding: 0; }} }}
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div>
+      <h1>360° Araç Giriş-Çıkış Delil Tutanağı</h1>
+      <div class="sub">{site_title} • Oturum #{int(sess['id'])}</div>
+    </div>
+    <button class="btn-print" onclick="window.print()">Yazdır / PDF</button>
+  </div>
+  <div class="meta">
+    <div><b>Plaka</b>{plate_disp}</div>
+    <div><b>Durum</b>{html.escape(status_lbl)}</div>
+    <div><b>Giriş Zamanı</b>{_fmt_ev_dt(sess.get("entry_time"))}</div>
+    <div><b>Çıkış Zamanı</b>{_fmt_ev_dt(sess.get("exit_time"))}</div>
+  </div>
+  <h2>Giriş Açıları (4 Kamera)</h2>
+  <div class="grid">{entry_cards}</div>
+  <h2>Çıkış Açıları (4 Kamera)</h2>
+  <div class="grid">{exit_cards}</div>
+</body>
+</html>"""
+    return HTMLResponse(content=doc)
 
 
 @router.post("/test/simulate-image", tags=["test"])

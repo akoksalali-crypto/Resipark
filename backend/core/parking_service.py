@@ -12,12 +12,13 @@ from typing import Any, Callable
 from sqlalchemy import and_, func, insert, or_, select, update
 
 import config
-from core import edition_manager, fuzzy_matcher, tariff_engine
+from core import edition_manager, fuzzy_matcher, tariff_engine, tray_icon
 from core.anpr_engine import (
     decode_image,
     extract_foreign_country_code,
     format_plate,
     normalize_foreign_plate,
+    normalize_manual_plate,
     normalize_plate,
     render_synthetic_frame,
 )
@@ -242,12 +243,18 @@ def session_dict(row) -> dict:
         "exit_image_path": m.get("exit_image_path"),
         "entry_rear_image_path": m.get("entry_rear_image_path"),
         "exit_rear_image_path": m.get("exit_rear_image_path"),
+        "entry_left_image_path": m.get("entry_left_image_path"),
+        "entry_right_image_path": m.get("entry_right_image_path"),
+        "exit_left_image_path": m.get("exit_left_image_path"),
+        "exit_right_image_path": m.get("exit_right_image_path"),
         "entry_rear_plate": m.get("entry_rear_plate"),
         "exit_rear_plate": m.get("exit_rear_plate"),
         "dual_verified": bool(m.get("dual_verified")),
         "subscriber_id": m.get("subscriber_id"),
         "shift_id": m.get("shift_id"),
         "key_slot": m.get("key_slot"),
+        "visit_group_id": m.get("visit_group_id"),
+        "visit_unit_label": m.get("visit_unit_label"),
         "is_foreign_plate": bool(m.get("is_foreign_plate")),
         "country_code": (m.get("country_code") or ("INT" if m.get("is_foreign_plate") else "TR")),
         "status": m.get("status"),
@@ -276,13 +283,18 @@ class ParkingService:
         self._recent_gate_events: dict[str, dict[str, Any]] = {}
         self._pending_unregistered_entry: dict[str, Any] | None = None
         self._snapshot_provider: Callable[[str], bytes | None] | None = None
+        self._demo_cooldown_override: int | None = 30
+        self._pending_attention: dict[str, Any] | None = None
 
     def set_snapshot_provider(self, provider: Callable[[str], bytes | None] | None) -> None:
         self._snapshot_provider = provider
 
     # ------------------------------------------------------------ cooldown
     def _cooldown_remaining(self, gate: str, plate: str) -> float:
-        cooldown = max(0, self.settings.get_int("cooldown_seconds", 60))
+        if db.is_demo_mode() and self._demo_cooldown_override is not None:
+            cooldown = max(0, int(self._demo_cooldown_override))
+        else:
+            cooldown = max(0, self.settings.get_int("cooldown_seconds", 60))
         last = self._last_seen.get((gate, plate))
         if last is None:
             return 0.0
@@ -299,6 +311,20 @@ class ParkingService:
         self._last_seen.clear()
 
     # ------------------------------------------------------------ images
+    @staticmethod
+    def _capture_target(folder_key: str, ts: datetime) -> tuple[Path, str]:
+        sub_rel = f"{ts:%Y-%m-%d}/{folder_key.lower()}"
+        demo_dir = db.demo_captures_dir()
+        demo_prefix = db.demo_captures_rel_prefix()
+        if demo_dir is not None and demo_prefix:
+            folder = demo_dir / ts.strftime("%Y-%m-%d") / folder_key.lower()
+            rel_dir = f"{demo_prefix}/{sub_rel}"
+        else:
+            folder = config.CAPTURES_DIR / ts.strftime("%Y-%m-%d") / folder_key.lower()
+            rel_dir = sub_rel
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder, rel_dir
+
     def save_capture(self, gate: str, plate: str, ts: datetime, frame=None, image_bytes: bytes | None = None) -> str | None:
         if cv2 is None:
             return None
@@ -308,9 +334,7 @@ class ParkingService:
             frame = render_synthetic_frame(plate, gate, ts.strftime("%d.%m.%Y %H:%M:%S"))
         if frame is None:
             return None
-        rel_dir = f"{ts:%Y-%m-%d}/{gate.lower()}"
-        folder = config.CAPTURES_DIR / ts.strftime("%Y-%m-%d") / gate.lower()
-        folder.mkdir(parents=True, exist_ok=True)
+        folder, rel_dir = self._capture_target(gate, ts)
         name = f"{ts:%H%M%S}_{plate}_{int(time.time() * 1000) % 1000:03d}.jpg"
         ok = cv2.imwrite(str(folder / name), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
         return f"{rel_dir}/{name}" if ok else None
@@ -326,9 +350,7 @@ class ParkingService:
         if not raw:
             return None
         safe_label = re.sub(r"[^A-Z0-9]", "", (label or "MANUAL").upper())[:16] or "MANUAL"
-        rel_dir = f"{ts:%Y-%m-%d}/{folder_key.lower()}"
-        folder = config.CAPTURES_DIR / ts.strftime("%Y-%m-%d") / folder_key.lower()
-        folder.mkdir(parents=True, exist_ok=True)
+        folder, rel_dir = self._capture_target(folder_key, ts)
         name = f"{ts:%H%M%S}_{safe_label}_{int(time.time() * 1000) % 1000:03d}.jpg"
         try:
             (folder / name).write_bytes(raw)
@@ -336,6 +358,76 @@ class ParkingService:
         except OSError as exc:
             log.warning("Kanıt fotoğrafı yazılamadı (%s): %s", folder / name, exc)
             return None
+
+    # ------------------------------------------------------------ demo & dikkat bildirimleri
+    def demo_status(self) -> dict[str, Any]:
+        st = db.get_demo_state()
+        normal_cd = max(0, self.settings.get_int("cooldown_seconds", 60))
+        eff_cd = (
+            max(0, int(self._demo_cooldown_override))
+            if (st.get("enabled") and self._demo_cooldown_override is not None)
+            else normal_cd
+        )
+        st["cooldown_seconds"] = self._demo_cooldown_override
+        st["effective_cooldown_seconds"] = eff_cd
+        return st
+
+    def set_demo_mode(self, enabled: bool, cooldown_seconds: int | None = 30) -> dict[str, Any]:
+        """İzole Demo modunu açar veya kapatır; gerçek veritabanına/fotoğraflara dokunmaz."""
+        with self._lock:
+            if enabled:
+                db.enter_demo_sandbox(copy_settings=True)
+                self._demo_cooldown_override = cooldown_seconds
+            else:
+                db.exit_demo_sandbox()
+                self._demo_cooldown_override = 30
+            self.settings.load()
+            self.reset_cooldown()
+            self._recent_gate_events.clear()
+            self._pending_unregistered_entry = None
+            self._pending_attention = None
+            st = self.demo_status()
+        self.emit("DEMO_MODE_CHANGED", st)
+        self.emit("SESSIONS_CHANGED", {})
+        return st
+
+    def record_attention(self, event_type: str, title: str, message: str, payload: dict[str, Any]) -> None:
+        self._pending_attention = {
+            "event": event_type,
+            "title": title,
+            "message": message,
+            "plate_number": payload.get("plate_number"),
+            "plate_display": payload.get("plate_display"),
+            "gate": payload.get("gate"),
+            "created_at": now_local().isoformat(),
+            "_mono": time.monotonic(),
+        }
+        tray_icon.wake_desktop_for_attention(title, message, debounce_seconds=10.0)
+
+    def get_pending_attention(self, max_age_seconds: float = 180.0) -> dict[str, Any] | None:
+        att = self._pending_attention
+        if not att:
+            return None
+        if (time.monotonic() - float(att.get("_mono", 0.0))) > max_age_seconds:
+            self._pending_attention = None
+            return None
+        return {k: v for k, v in att.items() if k != "_mono"}
+
+    def clear_pending_attention(self) -> None:
+        self._pending_attention = None
+
+    def _capture_side_snapshots(self, gate: str, plate: str, ts: datetime, force: bool = False) -> tuple[str | None, str | None]:
+        """Sol ve sağ yedek delil kameralarından anlık fotoğraf yakalar."""
+        if not force:
+            if self.settings.get("side_cameras_enabled", "0") != "1":
+                return None, None
+            scope = (self.settings.get("side_cameras_gate", "BOTH") or "BOTH").strip().upper()
+            if scope not in ("BOTH", gate.upper()):
+                return None, None
+        prefix = "entry" if gate.upper() == "ENTRY" else "exit"
+        left_img = self.save_live_snapshot(f"{prefix}_left", "SIDE_LEFT", plate, ts)
+        right_img = self.save_live_snapshot(f"{prefix}_right", "SIDE_RIGHT", plate, ts)
+        return left_img, right_img
 
     # ------------------------------------------------------------ barrier
     def open_barrier(self, gate: str, source: str, plate: str | None = None, notes: str | None = None,
@@ -392,11 +484,12 @@ class ParkingService:
                     )
                 ).first()
                 if grow is not None:
+                    raw_gmc = getattr(grow, "max_concurrent_vehicles", None)
                     grp = {
                         "group_id": int(grow.id),
                         "group_name": str(grow.name or ""),
                         "group_type": str(grow.group_type or "CORPORATE").upper(),
-                        "group_max_concurrent": int(getattr(grow, "max_concurrent_vehicles", 1) or 1),
+                        "group_max_concurrent": 1 if raw_gmc is None else max(0, int(raw_gmc)),
                         "group_overflow_policy": str(getattr(grow, "overflow_policy", "HOURLY_TARIFF") or "HOURLY_TARIFF").upper(),
                     }
             is_indef = bool(getattr(r, "is_indefinite", False))
@@ -534,11 +627,10 @@ class ParkingService:
     @staticmethod
     def _normalize_session_plate(plate_text: str, is_foreign: bool = False) -> str:
         if is_foreign:
-            cleaned = re.sub(r"[^A-Z0-9]", "", (plate_text or "").upper())
-            if len(cleaned) < 3 or len(cleaned) > 16:
+            norm = normalize_manual_plate(plate_text, allow_foreign=True)
+            if norm is None:
                 raise ServiceError("Yabancı/özel plaka 3-16 karakter (harf/rakam) olmalıdır.")
-            cc = extract_foreign_country_code(plate_text)
-            return (normalize_foreign_plate(plate_text) if cc else None) or cleaned
+            return norm
         plate = normalize_plate(plate_text)
         if plate is None:
             raise ServiceError(f"Geçersiz plaka formatı: {plate_text}")
@@ -558,7 +650,9 @@ class ParkingService:
                 is_sub = True
             elif pool_enabled and sub_info.get("group_id") is not None:
                 active_cnt = self._active_group_count(conn, sub_info["group_id"], exclude_session_id=sess["id"])
-                is_sub = active_cnt < int(sub_info.get("group_max_concurrent") or 1)
+                raw_gmc = sub_info.get("group_max_concurrent")
+                grp_limit = 1 if raw_gmc is None else max(0, int(raw_gmc))
+                is_sub = active_cnt < grp_limit
             else:
                 active_cnt = self._active_subscriber_count(conn, sub_info["id"], exclude_session_id=sess["id"])
                 is_sub = active_cnt < sub_info["max_concurrent_vehicles"]
@@ -946,12 +1040,21 @@ class ParkingService:
                        key_slot: str | None = None, is_foreign: bool = False, camera_role: str = "FRONT",
                        rear_image_path: str | None = None, country_code: str = "TR",
                        allow_unregistered: bool = False, custom_notes: str | None = None,
-                       trigger_barrier: bool = True) -> dict:
+                       trigger_barrier: bool = True, visit_group_id: int | None = None,
+                       visit_unit_label: str | None = None) -> dict:
         quota_exceeded = False
         special = None
         sub_info = None
         cc = (country_code or ("INT" if is_foreign else "TR")).strip().upper()[:6] or "TR"
         with db.get_engine().begin() as conn:
+            v_gid = int(visit_group_id) if visit_group_id is not None else None
+            v_label = (visit_unit_label or "").strip()[:120] or None
+            if v_gid is not None and not v_label:
+                grow = conn.execute(
+                    select(db.subscriber_groups.c.name).where(db.subscriber_groups.c.id == v_gid)
+                ).first()
+                if grow is not None:
+                    v_label = str(grow.name or "").strip()[:120] or None
             special = self._special_plate(conn, plate)
             if special and special["list_type"] == "BLACKLIST":
                 conn.execute(
@@ -973,6 +1076,12 @@ class ParkingService:
                     "country_code": cc,
                 }
                 self.emit("BLACKLIST_ALERT", alert)
+                self.record_attention(
+                    "BLACKLIST_ALERT",
+                    f"Kara Liste Uyarısı: {alert['plate_display']}",
+                    alert["reason"],
+                    alert,
+                )
                 self.emit("BARRIER_EVENT", {"gate": "ENTRY", "ok": False, "plate_number": plate, "notes": alert["reason"]})
                 return {"status": "ENTRY_BLOCKED_BLACKLIST", **alert}
 
@@ -989,7 +1098,8 @@ class ParkingService:
             pool_enabled = edition_manager.is_feature_enabled(self.settings, "feature_pool_quotas", default=True)
             if sub_info is not None:
                 if pool_enabled and sub_info.get("group_id") is not None:
-                    grp_limit = int(sub_info.get("group_max_concurrent") or 1)
+                    raw_gmc = sub_info.get("group_max_concurrent")
+                    grp_limit = 1 if raw_gmc is None else max(0, int(raw_gmc))
                     active_cnt = self._active_group_count(
                         conn, sub_info["group_id"], exclude_session_id=int(existing.id) if existing is not None else None
                     )
@@ -1072,6 +1182,10 @@ class ParkingService:
                     values["entry_rear_plate"] = plate
                 if key_slot:
                     values["key_slot"] = key_slot
+                if v_gid is not None:
+                    values["visit_group_id"] = v_gid
+                if v_label:
+                    values["visit_unit_label"] = v_label
                 if is_foreign and cc != "INT":
                     values["country_code"] = cc
                 conn.execute(update(PS).where(PS.c.id == existing.id).values(**values))
@@ -1089,6 +1203,8 @@ class ParkingService:
                         entry_rear_plate=plate if camera_role == "REAR" else None,
                         subscriber_id=assigned_sub_id,
                         key_slot=key_slot,
+                        visit_group_id=v_gid,
+                        visit_unit_label=v_label,
                         is_foreign_plate=is_foreign,
                         country_code=cc,
                         status="ACTIVE",
@@ -1115,6 +1231,12 @@ class ParkingService:
                 "at": time.monotonic(),
             }
             self.emit("UNREGISTERED_BLOCKED", unregistered_block_info)
+            self.record_attention(
+                "UNREGISTERED_BLOCKED",
+                f"Kayıtsız Araç Bekliyor: {unregistered_block_info['plate_display']}",
+                unregistered_block_info["reason"],
+                unregistered_block_info,
+            )
             self.emit(
                 "BARRIER_EVENT",
                 {"gate": "ENTRY", "ok": False, "plate_number": plate, "notes": unregistered_block_info["reason"]},
@@ -1123,6 +1245,12 @@ class ParkingService:
 
         if pool_block_info is not None:
             self.emit("POOL_QUOTA_BLOCKED", pool_block_info)
+            self.record_attention(
+                "POOL_QUOTA_BLOCKED",
+                f"Havuz Kotası Dolu: {pool_block_info['plate_display']}",
+                pool_block_info["reason"],
+                pool_block_info,
+            )
             self.emit(
                 "BARRIER_EVENT",
                 {"gate": "ENTRY", "ok": False, "plate_number": plate, "notes": pool_block_info["reason"]},
@@ -1130,6 +1258,16 @@ class ParkingService:
             return {"status": "ENTRY_BLOCKED_POOL_QUOTA", **pool_block_info}
 
         self._pending_unregistered_entry = None
+        left_img, right_img = self._capture_side_snapshots("ENTRY", plate, ts)
+        side_upd: dict[str, Any] = {}
+        if left_img and not session.get("entry_left_image_path"):
+            side_upd["entry_left_image_path"] = left_img
+        if right_img and not session.get("entry_right_image_path"):
+            side_upd["entry_right_image_path"] = right_img
+        if side_upd:
+            with db.get_engine().begin() as conn:
+                conn.execute(update(PS).where(PS.c.id == session_id).values(**side_upd))
+            session.update(side_upd)
 
         is_sub = assigned_sub_id is not None
         is_pool_sub = is_sub and bool(sub_info and sub_info.get("group_id") is not None)
@@ -1193,6 +1331,8 @@ class ParkingService:
             notes = f"Misafir girişi ({guest_pass.get('host_name') or 'Misafir'})"
         else:
             notes = "Yabancı/Özel plaka" if is_foreign else None
+        if v_label and v_label.lower() not in (notes or "").lower():
+            notes = f"Birim: {v_label} • {notes}"[:255] if notes else f"Birim: {v_label}"[:255]
 
         if trigger_barrier:
             barrier = self.open_barrier(
@@ -1239,6 +1379,8 @@ class ParkingService:
             "pool_group_name": sub_info.get("group_name") if (is_sub and sub_info) else None,
             "is_vip": is_vip, "is_guest": guest_pass is not None, "quota_exceeded": quota_exceeded,
             "is_foreign_plate": is_foreign, "country_code": session.get("country_code", cc),
+            "visit_group_id": session.get("visit_group_id"),
+            "visit_unit_label": session.get("visit_unit_label"),
             "image_path": image_path, "camera_role": camera_role, "barrier": barrier,
         }
         self.emit("ENTRY_EVENT", data)
@@ -1316,6 +1458,12 @@ class ParkingService:
             self.emit("EXIT_FUZZY_MATCH", data)
             return {"status": "EXIT_FUZZY_MATCH", **data}
         self.emit("EXIT_NO_MATCH", base)
+        self.record_attention(
+            "EXIT_NO_MATCH",
+            f"Çıkışta Eşleşmeyen Plaka: {base.get('plate_display') or plate}",
+            "İçeride açık giriş kaydı bulunamadı.",
+            base,
+        )
         return {"status": "EXIT_NO_MATCH", **base}
 
     def _fuzzy_candidates(self, conn, plate: str, ts: datetime, image_path: str | None) -> list[dict]:
@@ -1384,6 +1532,16 @@ class ParkingService:
                         )
                 session = session_dict(self._get_session(conn, session_id))
             plate = session["plate_number"]
+            left_img, right_img = self._capture_side_snapshots("EXIT", plate, ts)
+            side_upd: dict[str, Any] = {}
+            if left_img:
+                side_upd["exit_left_image_path"] = left_img
+            if right_img:
+                side_upd["exit_right_image_path"] = right_img
+            if side_upd:
+                with db.get_engine().begin() as conn:
+                    conn.execute(update(PS).where(PS.c.id == session_id).values(**side_upd))
+                session.update(side_upd)
             orig_method = session.get("payment_method") or "CASH"
             orig_paid = float(session.get("paid_amount") or 0.0)
             method_label = {"CASH": "Nakit", "POS": "POS", "MANUAL_EXEMPT": "Operatör Muaf"}.get(orig_method, orig_method)
@@ -1773,6 +1931,16 @@ class ParkingService:
                         .values(is_used=True)
                     )
                 session = session_dict(self._get_session(conn, session_id))
+            left_img, right_img = self._capture_side_snapshots("EXIT", plate, ts)
+            side_upd: dict[str, Any] = {}
+            if left_img and not session.get("exit_left_image_path"):
+                side_upd["exit_left_image_path"] = left_img
+            if right_img and not session.get("exit_right_image_path"):
+                side_upd["exit_right_image_path"] = right_img
+            if side_upd:
+                with db.get_engine().begin() as conn:
+                    conn.execute(update(PS).where(PS.c.id == session_id).values(**side_upd))
+                session.update(side_upd)
             paid_tariffs_enabled = edition_manager.is_feature_enabled(
                 self.settings, "feature_paid_tariffs", default=False
             )
@@ -1839,6 +2007,8 @@ class ParkingService:
         notes: str | None = None,
         trigger_barrier: bool = True,
         max_age_seconds: float = 120.0,
+        visit_group_id: int | None = None,
+        visit_unit_label: str | None = None,
     ) -> dict | None:
         """Son engellenen kayıtsız giriş plakasını bariyer açıldığında içerideki araçlara ekler."""
         with self._lock:
@@ -1862,29 +2032,59 @@ class ParkingService:
                 allow_unregistered=True,
                 custom_notes=notes or "Bariyer açıldı - kayıtsız araç kaydedildi",
                 trigger_barrier=trigger_barrier,
+                visit_group_id=visit_group_id,
+                visit_unit_label=visit_unit_label,
             )
 
-    def manual_open(self, gate: str, plate: str | None, notes: str | None) -> dict:
+    def manual_open(
+        self,
+        gate: str,
+        plate: str | None,
+        notes: str | None,
+        visit_group_id: int | None = None,
+        visit_unit_label: str | None = None,
+    ) -> dict:
         gate_u = gate.upper()
         text = notes or "Operatör manuel açma"
         if gate_u == "ENTRY":
             raw_plate = (plate or "").strip()
             if raw_plate:
                 if normalize_plate(raw_plate) is not None:
-                    return self.manual_entry(raw_plate, allow_foreign=False, notes=text)
+                    return self.manual_entry(
+                        raw_plate,
+                        allow_foreign=False,
+                        notes=text,
+                        visit_group_id=visit_group_id,
+                        visit_unit_label=visit_unit_label,
+                    )
                 cleaned = re.sub(r"[^A-Z0-9]", "", raw_plate.upper())
                 if 3 <= len(cleaned) <= 16:
-                    return self.manual_entry(raw_plate, allow_foreign=True, notes=text)
+                    return self.manual_entry(
+                        raw_plate,
+                        allow_foreign=True,
+                        notes=text,
+                        visit_group_id=visit_group_id,
+                        visit_unit_label=visit_unit_label,
+                    )
             else:
-                admitted = self.admit_pending_unregistered_entry(notes=text, trigger_barrier=True)
+                admitted = self.admit_pending_unregistered_entry(
+                    notes=text,
+                    trigger_barrier=True,
+                    visit_group_id=visit_group_id,
+                    visit_unit_label=visit_unit_label,
+                )
                 if admitted is not None:
                     return admitted
+        v_label = (visit_unit_label or "").strip()[:120]
+        if v_label and v_label.lower() not in text.lower():
+            text = f"Birim: {v_label} • {text}"[:255]
         plate_n = normalize_plate(plate) if plate else None
         return self.open_barrier(gate_u, "MANUAL_OVERRIDE", plate_n or (plate or None), text)
 
     def manual_entry(self, plate_text: str, open_barrier: bool = True,
                      allow_foreign: bool = False, key_slot: str | None = None,
-                     notes: str | None = None) -> dict:
+                     notes: str | None = None, visit_group_id: int | None = None,
+                     visit_unit_label: str | None = None) -> dict:
         """Operatörün elle giriş kaydı açması (LPR okuyamadıysa veya yabancı/özel plaka)."""
         slot = (key_slot or "").strip()[:30] or None
         if allow_foreign:
@@ -1902,6 +2102,7 @@ class ParkingService:
                     plate_val, cleaned[:30], 1.0, img, ts,
                     key_slot=slot, is_foreign=True, rear_image_path=rear_img, country_code=cc,
                     allow_unregistered=True, custom_notes=notes,
+                    visit_group_id=visit_group_id, visit_unit_label=visit_unit_label,
                 )
         plate = normalize_plate(plate_text)
         if plate is None:
@@ -1914,6 +2115,7 @@ class ParkingService:
             return self._process_entry(
                 plate, plate[:30], 1.0, img, ts, key_slot=slot, is_foreign=False, rear_image_path=rear_img,
                 allow_unregistered=True, custom_notes=notes,
+                visit_group_id=visit_group_id, visit_unit_label=visit_unit_label,
             )
 
     def assign_substitute(self, session_id: int, subscriber_id: int,
@@ -2467,3 +2669,84 @@ class ParkingService:
         with db.get_engine().connect() as conn:
             rows = conn.execute(stmt.order_by(PS.c.id.desc()).limit(limit)).all()
         return [session_dict(r) for r in rows]
+
+    def evidence_sessions(
+        self,
+        plate: str | None = None,
+        status: str | None = None,
+        start_day: date | None = None,
+        end_day: date | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        """360° delil inceleme ekranı için oturumları ve mevcut açı fotoğraflarını listeler."""
+        stmt = select(PS)
+        if start_day:
+            stmt = stmt.where(PS.c.entry_time >= datetime.combine(start_day, datetime.min.time()))
+        if end_day:
+            stmt = stmt.where(PS.c.entry_time < datetime.combine(end_day, datetime.min.time()) + timedelta(days=1))
+        if status and status.upper() != "ALL":
+            stmt = stmt.where(PS.c.status == status.upper())
+        if plate and plate.strip():
+            q = "".join(ch for ch in plate.upper() if ch.isalnum())
+            if q:
+                stmt = stmt.where(or_(PS.c.plate_number.like(f"%{q}%"), PS.c.raw_ocr_text.like(f"%{q}%")))
+        with db.get_engine().connect() as conn:
+            rows = conn.execute(stmt.order_by(PS.c.id.desc()).limit(max(1, min(limit, 300)))).all()
+        return [session_dict(r) for r in rows]
+
+    def evidence_session_detail(self, session_id: int) -> dict:
+        with db.get_engine().connect() as conn:
+            row = self._get_session(conn, session_id)
+            data = session_dict(row)
+        data["side_cameras_enabled"] = self.settings.get("side_cameras_enabled", "0") == "1"
+        data["side_cameras_gate"] = (self.settings.get("side_cameras_gate", "BOTH") or "BOTH").strip().upper()
+        return data
+
+    def capture_session_evidence(
+        self,
+        session_id: int,
+        scope: str = "SIDE",
+        gate: str | None = None,
+    ) -> dict:
+        """İlgili oturum için canlı kameralardan Sol/Sağ veya tüm açılardan manuel kanıt çeker."""
+        with db.get_engine().connect() as conn:
+            row = self._get_session(conn, session_id)
+        target_gate = (gate or "").strip().upper()
+        if target_gate not in ("ENTRY", "EXIT"):
+            target_gate = "EXIT" if str(row.status).upper() == "COMPLETED" else "ENTRY"
+        prefix = "entry" if target_gate == "ENTRY" else "exit"
+        plate = str(row.plate_number)
+        ts = now_local()
+        eff_scope = (scope or "SIDE").strip().upper()
+
+        updates: dict[str, Any] = {}
+        left_img, right_img = self._capture_side_snapshots(target_gate, plate, ts, force=True)
+        if left_img:
+            updates[f"{prefix}_left_image_path"] = left_img
+        if right_img:
+            updates[f"{prefix}_right_image_path"] = right_img
+
+        if eff_scope == "ALL":
+            front_ch = "ENTRY" if target_gate == "ENTRY" else "EXIT"
+            rear_ch = "ENTRY_REAR" if target_gate == "ENTRY" else "EXIT_REAR"
+            front_img = self.save_live_snapshot(prefix, front_ch, plate, ts)
+            rear_img = self.save_live_snapshot(f"{prefix}_rear", rear_ch, plate, ts)
+            if front_img:
+                updates[f"{prefix}_image_path"] = front_img
+            if rear_img:
+                updates[f"{prefix}_rear_image_path"] = rear_img
+
+        if updates:
+            with db.get_engine().begin() as conn:
+                conn.execute(update(PS).where(PS.c.id == session_id).values(**updates))
+                fresh = session_dict(self._get_session(conn, session_id))
+            self.emit("SESSIONS_CHANGED", {})
+        else:
+            fresh = self.evidence_session_detail(session_id)
+        return {
+            "session": fresh,
+            "gate": target_gate,
+            "scope": eff_scope,
+            "captured": updates,
+            "captured_count": len(updates),
+        }

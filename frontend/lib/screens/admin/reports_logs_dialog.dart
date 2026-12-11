@@ -7,6 +7,7 @@ import '../../core/formatters.dart';
 import '../../core/theme.dart';
 import '../../state/parking_provider.dart';
 import '../../widgets/capture_image.dart';
+import '../../widgets/vehicle_360_panel.dart';
 
 class ReportsLogsDialog extends StatefulWidget {
   final VoidCallback onClose;
@@ -444,6 +445,7 @@ class _ReportsLogsDialogState extends State<ReportsLogsDialog> {
                           columnSpacing: 16,
                           columns: [
                             const DataColumn(label: Text('Plaka')),
+                            const DataColumn(label: Text('Birim / Hedef')),
                             const DataColumn(label: Text('Giriş')),
                             const DataColumn(label: Text('Çıkış')),
                             const DataColumn(label: Text('Süre')),
@@ -453,6 +455,7 @@ class _ReportsLogsDialogState extends State<ReportsLogsDialog> {
                               DataColumn(label: Text('Tahsilat')),
                             ],
                             const DataColumn(label: Text('Durum')),
+                            const DataColumn(label: Text('360°')),
                           ],
                           rows: _sessions.take(50).map((s) {
                             final method = s['payment_method']?.toString();
@@ -468,6 +471,11 @@ class _ReportsLogsDialogState extends State<ReportsLogsDialog> {
                                 plateDisplay(s['plate_number'] as String?),
                                 style: const TextStyle(fontFamily: 'Consolas', fontWeight: FontWeight.w700),
                               )),
+                              DataCell(Text(
+                                (s['visit_unit_label'] ?? '').toString().trim().isNotEmpty
+                                    ? '${s['visit_unit_label']}'
+                                    : '-',
+                              )),
                               DataCell(Text(fmtDateTime(parseDt(s['entry_time'])))),
                               DataCell(Text(fmtDateTime(parseDt(s['exit_time'])))),
                               DataCell(Text(durationText(toInt(s['duration_minutes'])))),
@@ -477,6 +485,18 @@ class _ReportsLogsDialogState extends State<ReportsLogsDialog> {
                                 DataCell(Text(money(toDouble(s['paid_amount'])))),
                               ],
                               DataCell(Text(statusLabels[status] ?? status)),
+                              DataCell(
+                                IconButton(
+                                  tooltip: '360° Delil Görünümü',
+                                  visualDensity: VisualDensity.compact,
+                                  icon: Icon(Icons.threesixty_rounded, size: 17, color: AppColors.blue),
+                                  onPressed: () => openVehicle360Modal(
+                                    context,
+                                    initialSessionId: toInt(s['id']),
+                                    initialPlate: s['plate_number']?.toString(),
+                                  ),
+                                ),
+                              ),
                             ]);
                           }).toList(),
                         ),
@@ -611,8 +631,11 @@ class _ReportsLogsDialogState extends State<ReportsLogsDialog> {
                                   style: const TextStyle(fontFamily: 'Consolas'),
                                 )),
                                 DataCell(
-                                  hasImg
-                                      ? OutlinedButton.icon(
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (hasImg)
+                                        OutlinedButton.icon(
                                           onPressed: () => _showLogPhotoDialog(l),
                                           style: OutlinedButton.styleFrom(
                                             foregroundColor: isManual ? AppColors.amber : AppColors.blue,
@@ -624,7 +647,22 @@ class _ReportsLogsDialogState extends State<ReportsLogsDialog> {
                                           icon: const Icon(Icons.photo_camera_outlined, size: 15),
                                           label: const Text('Fotoğraf', style: TextStyle(fontSize: 11.5)),
                                         )
-                                      : Text('-', style: TextStyle(color: AppColors.textSecondary)),
+                                      else
+                                        Text('-', style: TextStyle(color: AppColors.textSecondary)),
+                                      if ((l['plate_number'] ?? '').toString().isNotEmpty) ...[
+                                        const SizedBox(width: 4),
+                                        IconButton(
+                                          tooltip: '360° Delil Görünümü',
+                                          visualDensity: VisualDensity.compact,
+                                          icon: Icon(Icons.threesixty_rounded, size: 16, color: AppColors.blue),
+                                          onPressed: () => openVehicle360Modal(
+                                            context,
+                                            initialPlate: l['plate_number']?.toString(),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
                                 ),
                                 DataCell(Text('${l['notes'] ?? '-'}')),
                               ],

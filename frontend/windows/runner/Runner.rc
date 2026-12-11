@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.smartpark" "\0"
-            VALUE "FileDescription", "smartpark_lpr" "\0"
+            VALUE "CompanyName", "Resipark" "\0"
+            VALUE "FileDescription", "Resipark LPR" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "smartpark_lpr" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.smartpark. All rights reserved." "\0"
-            VALUE "OriginalFilename", "smartpark_lpr.exe" "\0"
-            VALUE "ProductName", "smartpark_lpr" "\0"
+            VALUE "InternalName", "Resipark_lpr" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Resipark. All rights reserved." "\0"
+            VALUE "OriginalFilename", "Resipark_lpr.exe" "\0"
+            VALUE "ProductName", "Resipark LPR" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

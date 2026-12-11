@@ -400,7 +400,26 @@ def _encode_frame(frame, max_width: int) -> tuple[int, int, str]:
     return w, h, b64
 
 
-def test_source(source: str, max_width: int = 480) -> dict:
+def _open_rtsp_with_timeout(url: str, timeout_ms: int = 4000):
+    params: list[int] = []
+    for prop in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+        if hasattr(cv2, prop):
+            params.extend([int(getattr(cv2, prop)), int(timeout_ms)])
+    try:
+        cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG, params) if params else cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+    except Exception:  # noqa: BLE001
+        cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+    try:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        for prop in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+            if hasattr(cv2, prop):
+                cap.set(getattr(cv2, prop), int(timeout_ms))
+    except Exception:  # noqa: BLE001
+        pass
+    return cap
+
+
+def test_source(source: str, max_width: int = 480, timeout_ms: int = 4000) -> dict:
     """RTSP/HTTP/webcam/video/MOCK_VIDEO kaynağından tek kare yakalayıp durumu döndürür."""
     if cv2 is None:
         return {"ok": False, "error": "OpenCV (cv2) kurulu değil."}
@@ -439,11 +458,7 @@ def test_source(source: str, max_width: int = 480) -> dict:
     if isinstance(target, int):
         cap = cv2.VideoCapture(target, cv2.CAP_DSHOW)
     elif isinstance(target, str) and target.lower().startswith("rtsp"):
-        cap = cv2.VideoCapture(target, cv2.CAP_FFMPEG)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        for prop in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
-            if hasattr(cv2, prop):
-                cap.set(getattr(cv2, prop), 5000)
+        cap = _open_rtsp_with_timeout(target, timeout_ms=timeout_ms)
     else:
         cap = cv2.VideoCapture(str(target))
 
@@ -482,6 +497,7 @@ def probe_nvr_channels(
     start_channel: int = 1,
     end_channel: int = 8,
     stream: str = "main",
+    timeout_ms: int = 3500,
 ) -> list[dict]:
     """Belirtilen NVR kanal aralığını paralel test edip canlı önizlemeleri döndürür."""
     if end_channel < start_channel:
@@ -493,7 +509,7 @@ def probe_nvr_channels(
 
     def _probe_one(ch: int) -> dict:
         url = build_rtsp_url(brand, host, port, username, password, ch, stream)
-        res = test_source(url, max_width=360)
+        res = test_source(url, max_width=360, timeout_ms=timeout_ms)
         return {"channel": ch, "rtsp_url": url, **res}
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -617,3 +633,421 @@ def resolve_onvif_stream_uris(
     except Exception as exc:
         log.debug("ONVIF GetStreamUri çözümlenemedi (%s): %s", xaddr, exc)
         return []
+
+
+def probe_single_ip(ip: str, port: int = 554, timeout: float = 0.8) -> dict:
+    """Tek bir IP adresinin RTSP erişilebilirliğini, açık portlarını ve marka ipucunu yoklar."""
+    clean_ip = (ip or "").strip()
+    if not clean_ip:
+        return {"ok": False, "ip": "", "reachable": False, "error": "IP adresi boş olamaz."}
+    p = int(port or 554)
+    rtsp_open = _tcp_open(clean_ip, p, timeout)
+    open_ports = [p] if rtsp_open else []
+    for extra in (80, 8000, 8080, 8899, 37777, 34567):
+        if extra != p and _tcp_open(clean_ip, extra, min(0.35, timeout)):
+            open_ports.append(extra)
+    if not open_ports:
+        return {
+            "ok": False,
+            "ip": clean_ip,
+            "port": p,
+            "reachable": False,
+            "brand_hint": "generic",
+            "brand_label": BRAND_PRESETS["generic"]["label"],
+            "device_type": "UNREACHABLE",
+            "open_ports": [],
+            "banner": "",
+            "error": f"{clean_ip}:{p} adresine TCP bağlantısı kurulamadı.",
+        }
+    banner = _rtsp_server_banner(clean_ip, port=p, timeout=max(0.6, timeout)) if rtsp_open else ""
+    brand_hint = _infer_brand(banner, open_ports)
+    low_banner = banner.lower()
+    is_nvr = any(k in low_banner for k in ("h264dvr", "dvr", "nvr", "xvr")) or 34567 in open_ports
+    return {
+        "ok": True,
+        "ip": clean_ip,
+        "port": p,
+        "reachable": rtsp_open or bool(open_ports),
+        "rtsp_open": rtsp_open,
+        "brand_hint": brand_hint,
+        "brand_label": BRAND_PRESETS.get(brand_hint, BRAND_PRESETS["generic"])["label"],
+        "device_type": "NVR" if is_nvr else "RTSP_DEVICE",
+        "open_ports": open_ports,
+        "banner": banner,
+        "error": "" if rtsp_open else f"Cihaz açık ancak RTSP portu ({p}) yanıt vermedi.",
+    }
+
+
+def _rtsp_check_auth(rtsp_url: str, timeout: float = 2.0) -> tuple[bool, int | None, str]:
+    """RTSP DESCRIBE ile kimlik doğrulama durumunu (örn. 401 Yetkisiz) hızlıca kontrol eder."""
+    try:
+        parsed = urlparse(rtsp_url)
+        host = parsed.hostname
+        if not host:
+            return False, None, "Geçersiz RTSP adresi"
+        port = parsed.port or 554
+        user = unquote(parsed.username or "")
+        pw = unquote(parsed.password or "")
+        path_q = parsed.path or "/"
+        if parsed.query:
+            path_q = f"{path_q}?{parsed.query}"
+        clean_uri = f"rtsp://{host}:{port}{path_q}"
+
+        def _send_describe(auth_header: str = "") -> tuple[int | None, str]:
+            with socket.create_connection((host, port), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                req = (
+                    f"DESCRIBE {clean_uri} RTSP/1.0\r\n"
+                    "CSeq: 1\r\n"
+                    "Accept: application/sdp\r\n"
+                    f"{auth_header}"
+                    "\r\n"
+                )
+                sock.sendall(req.encode("utf-8", errors="ignore"))
+                raw = sock.recv(2048).decode("latin1", errors="ignore")
+            lines = raw.splitlines()
+            if not lines:
+                return None, ""
+            m = re.match(r"RTSP/\d\.\d\s+(\d{3})", lines[0])
+            code = int(m.group(1)) if m else None
+            return code, raw
+
+        code, raw = _send_describe()
+        if code == 401 and user:
+            www_match = re.search(r"WWW-Authenticate:\s*(.+)", raw, re.IGNORECASE)
+            www = www_match.group(1).strip() if www_match else ""
+            if www.lower().startswith("digest"):
+                realm_m = re.search(r'realm="([^"]*)"', www, re.IGNORECASE)
+                nonce_m = re.search(r'nonce="([^"]*)"', www, re.IGNORECASE)
+                if realm_m and nonce_m:
+                    realm, nonce = realm_m.group(1), nonce_m.group(1)
+                    ha1 = hashlib.md5(f"{user}:{realm}:{pw}".encode("utf-8")).hexdigest()
+                    ha2 = hashlib.md5(f"DESCRIBE:{clean_uri}".encode("utf-8")).hexdigest()
+                    resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
+                    auth_h = (
+                        f'Authorization: Digest username="{user}", realm="{realm}", '
+                        f'nonce="{nonce}", uri="{clean_uri}", response="{resp}"\r\n'
+                    )
+                    code, raw = _send_describe(auth_h)
+            else:
+                tok = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+                code, raw = _send_describe(f"Authorization: Basic {tok}\r\n")
+
+        if code == 401:
+            return False, 401, "401 Yetkisiz: Kullanıcı adı veya şifre hatalı."
+        return True, code, ""
+    except OSError as exc:
+        return True, None, str(exc)
+
+
+def _with_rtsp_auth(host: str, port: int, path: str, username: str, password: str) -> str:
+    u = quote((username or "").strip(), safe="")
+    pw = quote(password or "", safe="")
+    if u and pw:
+        auth = f"{u}:{pw}@"
+    elif u:
+        auth = f"{u}@"
+    else:
+        auth = ""
+    clean_path = path if path.startswith("/") else f"/{path}"
+    return f"rtsp://{auth}{host}:{int(port or 554)}{clean_path}"
+
+
+def auto_probe_camera_rtsp(
+    host: str,
+    port: int = 554,
+    username: str = "admin",
+    password: str = "",
+    stream: str = "main",
+    preferred_brand: str = "auto",
+) -> dict:
+    """ONVIF + marka şablonları + yaygın RTSP yollarını deneyerek çalışan ilk akışı bulur."""
+    clean_host = (host or "").strip()
+    if not clean_host:
+        return {"ok": False, "auth_error": False, "error": "IP adresi boş olamaz."}
+
+    p = int(port or 554)
+    candidates: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+
+    def _add(brand_name: str, url: str) -> None:
+        if url and url not in seen_urls:
+            seen_urls.add(url)
+            candidates.append((brand_name, url))
+
+    # 1. ONVIF cihaz servisleri
+    for scheme_port in ("", ":8080", ":8899"):
+        xaddr = f"http://{clean_host}{scheme_port}/onvif/device_service"
+        try:
+            uris = resolve_onvif_stream_uris(xaddr, username=username, password=password, timeout=1.6)
+            for u in uris:
+                if u.get("stream") == stream or len(uris) == 1:
+                    _add("onvif", u["rtsp_url"])
+        except Exception:
+            pass
+
+    # 2. Tercih edilen ve marka şablonları
+    brand_order = list(BRAND_PRESETS.keys())
+    pref = (preferred_brand or "auto").strip().lower()
+    if pref in BRAND_PRESETS:
+        brand_order = [pref] + [b for b in brand_order if b != pref]
+    for b in brand_order:
+        _add(b, build_rtsp_url(b, clean_host, p, username, password, channel=1, stream=stream))
+
+    # 3. Yaygın bağımsız IP kamera RTSP yolları
+    common_paths = (
+        ["/12", "/11", "/live/ch1", "/live/ch0", "/h264Preview_01_sub", "/h264Preview_01_main"]
+        if stream == "sub"
+        else ["/11", "/12", "/live/ch0", "/live/ch1", "/h264Preview_01_main", "/h264Preview_01_sub", "/cam/realmonitor?channel=1&subtype=0"]
+    )
+    for cp in common_paths:
+        _add("generic", _with_rtsp_auth(clean_host, p, cp, username, password))
+
+    auth_401 = False
+    last_err = "Çalışan RTSP akışı bulunamadı."
+    for b_name, url in candidates:
+        ok_auth, code, auth_msg = _rtsp_check_auth(url, timeout=1.8)
+        if code == 401 and not ok_auth:
+            auth_401 = True
+            last_err = auth_msg
+            continue
+        res = test_source(url, max_width=360, timeout_ms=3200)
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "brand": b_name,
+                "rtsp_url": url,
+                "masked_url": mask_rtsp_url(url),
+                "auth_error": False,
+                **res,
+            }
+        if res.get("error"):
+            last_err = str(res["error"])
+
+    return {
+        "ok": False,
+        "auth_error": auth_401,
+        "error": "Kamera kullanıcı adı veya şifresi hatalı (401 Yetkisiz)." if auth_401 else last_err,
+    }
+
+
+def smart_connect_camera(
+    host: str = "",
+    port: int = 554,
+    username: str = "admin",
+    password: str = "",
+    stream: str = "main",
+    brand: str = "auto",
+    start_channel: int = 1,
+    end_channel: int = 8,
+    raw_rtsp_url: str = "",
+) -> dict:
+    """Tek ekranlı akıllı kurulum: ham RTSP, tek IP kamera veya NVR kanallarını otomatik algılayıp test eder."""
+    raw = (raw_rtsp_url or "").strip()
+    if raw:
+        ok_auth, code, auth_msg = _rtsp_check_auth(raw, timeout=2.0)
+        if code == 401 and not ok_auth:
+            return {
+                "ok": False,
+                "mode": "RAW_RTSP",
+                "auth_error": True,
+                "error": auth_msg,
+                "channels": [],
+                "active_count": 0,
+                "total_probed": 1,
+            }
+        res = test_source(raw, max_width=360, timeout_ms=4000)
+        ch_entry = {"channel": 1, "rtsp_url": raw, **res}
+        return {
+            "ok": bool(res.get("ok")),
+            "mode": "RAW_RTSP",
+            "brand": "generic",
+            "brand_label": BRAND_PRESETS["generic"]["label"],
+            "device_type": "RTSP_DEVICE",
+            "auth_error": False,
+            "error": res.get("error", ""),
+            "channels": [ch_entry],
+            "active_count": 1 if res.get("ok") else 0,
+            "total_probed": 1,
+        }
+
+    clean_host = (host or "").strip()
+    if not clean_host:
+        return {"ok": False, "auth_error": False, "error": "IP adresi boş olamaz.", "channels": [], "active_count": 0, "total_probed": 0}
+
+    p = int(port or 554)
+    info = probe_single_ip(clean_host, port=p, timeout=0.9)
+    if not info.get("reachable"):
+        return {
+            "ok": False,
+            "mode": "UNREACHABLE",
+            "ip": clean_host,
+            "brand": "generic",
+            "brand_label": BRAND_PRESETS["generic"]["label"],
+            "device_type": "UNREACHABLE",
+            "auth_error": False,
+            "error": info.get("error", "Cihaza erişilemedi."),
+            "channels": [],
+            "active_count": 0,
+            "total_probed": 0,
+        }
+
+    req_brand = (brand or "auto").strip().lower()
+    detected_brand = info.get("brand_hint", "generic") if req_brand in ("", "auto") else req_brand
+    if detected_brand not in BRAND_PRESETS:
+        detected_brand = "generic"
+
+    # Hızlı 401 kimlik doğrulama ön kontrolü
+    sample_url = build_rtsp_url(
+        detected_brand if detected_brand != "generic" else "hikvision",
+        clean_host,
+        p,
+        username,
+        password,
+        channel=max(1, start_channel),
+        stream=stream,
+    )
+    ok_auth, code, auth_msg = _rtsp_check_auth(sample_url, timeout=1.8)
+    if code == 401 and not ok_auth:
+        return {
+            "ok": False,
+            "mode": info.get("device_type", "RTSP_DEVICE"),
+            "ip": clean_host,
+            "brand": detected_brand,
+            "brand_label": BRAND_PRESETS.get(detected_brand, BRAND_PRESETS["generic"])["label"],
+            "device_type": info.get("device_type", "RTSP_DEVICE"),
+            "auth_error": True,
+            "error": "Cihaz kullanıcı adı veya şifresi hatalı (401 Yetkisiz).",
+            "channels": [],
+            "active_count": 0,
+            "total_probed": 0,
+        }
+
+    is_nvr_hint = info.get("device_type") == "NVR"
+    channels: list[dict] = []
+    mode = "AUTO"
+
+    # NVR veya açık marka/çoklu kanal istendiyse NVR kanallarını tara
+    if is_nvr_hint or (req_brand not in ("", "auto") and BRAND_PRESETS.get(detected_brand, {}).get("supports_nvr")):
+        mode = "NVR"
+        channels = probe_nvr_channels(
+            detected_brand,
+            clean_host,
+            port=p,
+            username=username,
+            password=password,
+            start_channel=start_channel,
+            end_channel=end_channel,
+            stream=stream,
+            timeout_ms=3000,
+        )
+        if any(c.get("ok") for c in channels):
+            active = sum(1 for c in channels if c.get("ok"))
+            return {
+                "ok": True,
+                "mode": mode,
+                "ip": clean_host,
+                "brand": detected_brand,
+                "brand_label": BRAND_PRESETS.get(detected_brand, BRAND_PRESETS["generic"])["label"],
+                "device_type": info.get("device_type", "NVR"),
+                "auth_error": False,
+                "error": "",
+                "channels": channels,
+                "active_count": active,
+                "total_probed": len(channels),
+            }
+
+    # Tekil kamera / otomatik algılama (ONVIF + yaygın yollar)
+    probe_res = auto_probe_camera_rtsp(
+        clean_host,
+        port=p,
+        username=username,
+        password=password,
+        stream=stream,
+        preferred_brand=detected_brand if detected_brand != "generic" else "auto",
+    )
+    if probe_res.get("ok"):
+        found_brand = probe_res.get("brand", detected_brand)
+        ch1 = {
+            "channel": 1,
+            "rtsp_url": probe_res["rtsp_url"],
+            "ok": True,
+            "width": probe_res.get("width", 0),
+            "height": probe_res.get("height", 0),
+            "latency_ms": probe_res.get("latency_ms", 0),
+            "snapshot_base64": probe_res.get("snapshot_base64", ""),
+            "error": "",
+        }
+        # Eğer marka NVR destekliyorsa ve end_channel > 1 ise diğer kanalları da hızlıca kontrol et
+        extra_channels = [ch1]
+        if end_channel > 1 and found_brand in BRAND_PRESETS and BRAND_PRESETS[found_brand].get("supports_nvr"):
+            rest = probe_nvr_channels(
+                found_brand,
+                clean_host,
+                port=p,
+                username=username,
+                password=password,
+                start_channel=max(2, start_channel),
+                end_channel=end_channel,
+                stream=stream,
+                timeout_ms=2800,
+            )
+            extra_channels.extend(rest)
+        active = sum(1 for c in extra_channels if c.get("ok"))
+        return {
+            "ok": True,
+            "mode": "NVR" if active > 1 else "CAMERA",
+            "ip": clean_host,
+            "brand": found_brand,
+            "brand_label": BRAND_PRESETS.get(found_brand, BRAND_PRESETS["generic"])["label"],
+            "device_type": "NVR" if active > 1 else info.get("device_type", "CAMERA"),
+            "auth_error": False,
+            "error": "",
+            "channels": extra_channels,
+            "active_count": active,
+            "total_probed": len(extra_channels),
+        }
+
+    # Son çare: NVR kanallarını henüz taramadıysak Hikvision/Dahua şablonuyla tara
+    if not channels and req_brand in ("", "auto"):
+        fallback_brand = detected_brand if detected_brand != "generic" else "hikvision"
+        channels = probe_nvr_channels(
+            fallback_brand,
+            clean_host,
+            port=p,
+            username=username,
+            password=password,
+            start_channel=start_channel,
+            end_channel=end_channel,
+            stream=stream,
+            timeout_ms=2800,
+        )
+        active = sum(1 for c in channels if c.get("ok"))
+        if active > 0:
+            return {
+                "ok": True,
+                "mode": "NVR",
+                "ip": clean_host,
+                "brand": fallback_brand,
+                "brand_label": BRAND_PRESETS.get(fallback_brand, BRAND_PRESETS["generic"])["label"],
+                "device_type": "NVR",
+                "auth_error": False,
+                "error": "",
+                "channels": channels,
+                "active_count": active,
+                "total_probed": len(channels),
+            }
+
+    return {
+        "ok": False,
+        "mode": mode,
+        "ip": clean_host,
+        "brand": detected_brand,
+        "brand_label": BRAND_PRESETS.get(detected_brand, BRAND_PRESETS["generic"])["label"],
+        "device_type": info.get("device_type", "RTSP_DEVICE"),
+        "auth_error": bool(probe_res.get("auth_error")),
+        "error": probe_res.get("error", "Cihazda canlı RTSP kanalı bulunamadı."),
+        "channels": channels,
+        "active_count": 0,
+        "total_probed": len(channels),
+    }

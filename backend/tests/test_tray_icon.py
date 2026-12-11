@@ -63,14 +63,14 @@ class TestTrayIcon(unittest.TestCase):
             bundle_dir = root / "bundle"
             runner_dir = root / "frontend" / "build" / "windows" / "x64" / "runner"
             (runner_dir / "Debug").mkdir(parents=True)
-            debug_exe = runner_dir / "Debug" / "smartpark_lpr.exe"
+            debug_exe = runner_dir / "Debug" / "Resipark_lpr.exe"
             debug_exe.write_bytes(b"")
 
             with patch.object(config, "BASE_DIR", backend_dir), patch.object(config, "BUNDLE_DIR", bundle_dir):
                 self.assertEqual(find_desktop_app_exe(), debug_exe)
 
                 (runner_dir / "Release").mkdir(parents=True)
-                rel_exe = runner_dir / "Release" / "smartpark_lpr.exe"
+                rel_exe = runner_dir / "Release" / "Resipark_lpr.exe"
                 rel_exe.write_bytes(b"")
                 self.assertEqual(find_desktop_app_exe(), rel_exe)
 

@@ -505,10 +505,13 @@ class _ResidenceResidentsPanelState extends State<ResidenceResidentsPanel>
     required Set<String> activePlateSet,
   }) {
     final gid = toInt(g['id']);
-    final maxC = toInt(g['max_concurrent_vehicles']) <= 0 ? 1 : toInt(g['max_concurrent_vehicles']);
+    final rawMax = toInt(g['max_concurrent_vehicles']);
+    final maxC = rawMax < 0 ? 0 : rawMax;
     final actC = toInt(g['active_count']);
     final blockName = (g['block_name'] ?? '').toString();
-    final occColor = actC >= maxC ? AppColors.red : (actC > 0 ? AppColors.amber : AppColors.green);
+    final occColor = maxC == 0
+        ? (actC > 0 ? AppColors.red : AppColors.textSecondary)
+        : (actC >= maxC ? AppColors.red : (actC > 0 ? AppColors.amber : AppColors.green));
 
     return Container(
       padding: const EdgeInsets.all(12),
@@ -1003,7 +1006,11 @@ class _ResidencePlateFormDialogState extends State<_ResidencePlateFormDialog> {
               TextField(
                 controller: _plateCtrl,
                 textCapitalization: TextCapitalization.characters,
-                decoration: const InputDecoration(labelText: 'Plaka *', hintText: '34 ABC 123'),
+                decoration: const InputDecoration(
+                  labelText: 'Plaka *',
+                  hintText: '34 ABC 123 veya yabancı (ör. DE M AB 1234)',
+                  helperText: 'Türk veya yabancı plaka girebilirsiniz.',
+                ),
               ),
               const SizedBox(height: 8),
               Row(
@@ -1181,7 +1188,10 @@ class _ResidentExtraPlatesDialogState extends State<_ResidentExtraPlatesDialog> 
                     child: TextField(
                       controller: _plateCtrl,
                       textCapitalization: TextCapitalization.characters,
-                      decoration: const InputDecoration(labelText: 'Ek Plaka', hintText: '34XYZ99'),
+                      decoration: const InputDecoration(
+                        labelText: 'Ek Plaka',
+                        hintText: '34XYZ99 veya yabancı plaka',
+                      ),
                     ),
                   ),
                   const SizedBox(width: 8),

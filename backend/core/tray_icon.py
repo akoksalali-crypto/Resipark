@@ -34,14 +34,10 @@ def find_desktop_app_exe() -> Path | None:
     """Kurulu veya derlenmiş Resipark masaüstü uygulamasının (.exe) yolunu bulur."""
     runner_dir = config.BASE_DIR.parent / "frontend" / "build" / "windows" / "x64" / "runner"
     candidates = [
-        config.BUNDLE_DIR.parent / "resipark.exe",
-        config.BUNDLE_DIR / "resipark.exe",
-        config.BUNDLE_DIR.parent / "smartpark_lpr.exe",
-        config.BUNDLE_DIR / "smartpark_lpr.exe",
-        runner_dir / "Release" / "resipark.exe",
-        runner_dir / "Release" / "smartpark_lpr.exe",
-        runner_dir / "Debug" / "resipark.exe",
-        runner_dir / "Debug" / "smartpark_lpr.exe",
+        config.BUNDLE_DIR.parent / "Resipark_lpr.exe",
+        config.BUNDLE_DIR / "Resipark_lpr.exe",
+        runner_dir / "Release" / "Resipark_lpr.exe",
+        runner_dir / "Debug" / "Resipark_lpr.exe",
     ]
     for path in candidates:
         try:
@@ -154,7 +150,12 @@ if sys.platform.startswith("win"):
     NIF_MESSAGE = 0x00000001
     NIF_ICON = 0x00000002
     NIF_TIP = 0x00000004
+    NIF_INFO = 0x00000010
     NIF_GUID = 0x00000020
+
+    NIIF_INFO = 0x00000001
+    NIIF_WARNING = 0x00000002
+    NIIF_ERROR = 0x00000003
 
     IMAGE_ICON = 1
     LR_LOADFROMFILE = 0x00000010
@@ -169,7 +170,14 @@ if sys.platform.startswith("win"):
     TPM_NONOTIFY = 0x0080
     TPM_RETURNCMD = 0x0100
 
+    SW_SHOW = 5
     SW_RESTORE = 9
+
+    HWND_TOPMOST = -1
+    HWND_NOTOPMOST = -2
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_SHOWWINDOW = 0x0040
 
     MB_OK = 0x00000000
     MB_YESNO = 0x00000004
@@ -349,8 +357,22 @@ if sys.platform.startswith("win"):
     user32.IsIconic.argtypes = [wintypes.HWND]
     user32.IsIconic.restype = wintypes.BOOL
 
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindow.restype = wintypes.BOOL
+
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
 
     user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
     user32.MessageBoxW.restype = ctypes.c_int
@@ -419,7 +441,7 @@ def _is_own_desktop_window(hwnd: int) -> bool:
 
 
 def _focus_existing_desktop_window() -> bool:
-    """Bu projeye ait açık Resipark masaüstü penceresi varsa onu öne getirir."""
+    """Bu projeye ait açık Resipark masaüstü penceresini TOPMOST nudge ile öne getirir."""
     if not sys.platform.startswith("win"):
         return False
     try:
@@ -427,8 +449,13 @@ def _focus_existing_desktop_window() -> bool:
             hwnd = int(user32.FindWindowW(None, title) or 0)
             if not hwnd or not _is_own_desktop_window(hwnd):
                 continue
+            if not user32.IsWindowVisible(hwnd):
+                user32.ShowWindow(hwnd, SW_SHOW)
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, SW_RESTORE)
+            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+            user32.SetWindowPos(hwnd, wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0, flags)
+            user32.SetWindowPos(hwnd, wintypes.HWND(HWND_NOTOPMOST), 0, 0, 0, 0, flags)
             user32.SetForegroundWindow(hwnd)
             return True
         return False
@@ -472,6 +499,43 @@ def launch_or_focus_desktop_app() -> bool:
 def focus_existing_app_or_cashier() -> None:
     """İkinci sunucu açılışında yeni ikon eklemek yerine ana programı öne getirir/başlatır."""
     launch_or_focus_desktop_app()
+
+
+_wake_lock = threading.Lock()
+_last_wake_ts: float = 0.0
+
+
+def wake_desktop_for_attention(
+    title: str,
+    message: str,
+    *,
+    debounce_seconds: float = 10.0,
+    warning: bool = True,
+) -> bool:
+    """Kritik LPR bildirimlerinde masaüstü uygulamasını öne getirir/açar ve tepsi balonu gösterir."""
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return False
+    global _last_wake_ts
+    now = time.monotonic()
+    with _wake_lock:
+        if debounce_seconds > 0 and (now - _last_wake_ts) < debounce_seconds:
+            return False
+        _last_wake_ts = now
+
+    inst = _active_tray_instance
+    if inst is not None and inst.is_running:
+        try:
+            inst.show_balloon(title, message, warning=warning)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if sys.platform.startswith("win"):
+        threading.Thread(
+            target=launch_or_focus_desktop_app,
+            name="resipark-wake-desktop",
+            daemon=True,
+        ).start()
+    return True
 
 
 _active_tray_instance: "ServerTrayIcon | None" = None
@@ -585,6 +649,20 @@ class ServerTrayIcon:
             nid_fallback.szTip = tip
             ok = bool(shell32.Shell_NotifyIconW(NIM_MODIFY if modify else NIM_ADD, ctypes.byref(nid_fallback)))
         return ok
+
+    def show_balloon(self, title: str, message: str, warning: bool = True) -> bool:
+        """Windows sistem tepsisi üzerinden bildirim balonu gösterir (`NIF_INFO`)."""
+        if not sys.platform.startswith("win") or not self._hwnd:
+            return False
+        try:
+            nid = self._make_nid(NIF_INFO, with_guid=self._use_guid)
+            nid.szInfoTitle = (title or "Resipark")[:63]
+            nid.szInfo = (message or "")[:255]
+            nid.uTimeoutOrVersion = 6000
+            nid.dwInfoFlags = NIIF_WARNING if warning else NIIF_INFO
+            return bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+        except Exception:  # noqa: BLE001
+            return False
 
     def _delete_icon(self) -> None:
         if not self._hwnd:

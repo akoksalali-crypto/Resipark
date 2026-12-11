@@ -239,6 +239,9 @@ class ParkingProvider extends ChangeNotifier {
   Map<String, dynamic> camerasStatus = {};
   Map<String, dynamic> anprInfo = {};
   Map<String, dynamic> relayIoStatus = {};
+  bool demoEnabled = false;
+  int? demoCooldownSeconds = 30;
+  Map<String, dynamic>? pendingAttention;
 
   // İstatistikler
   int activeCount = 0;
@@ -258,6 +261,9 @@ class ParkingProvider extends ChangeNotifier {
   Uint8List? exitSnapshot;
   Uint8List? entryRearSnapshot;
   Uint8List? exitRearSnapshot;
+  Uint8List? sideLeftSnapshot;
+  Uint8List? sideRightSnapshot;
+  bool swapEntryExitCards = false;
 
   // Listeler
   List<ActiveSession> activeSessions = [];
@@ -651,6 +657,116 @@ class ParkingProvider extends ChangeNotifier {
     await AppConfig.saveDualCameraSideBySide(value);
   }
 
+  void toggleEntryExitCards() {
+    swapEntryExitCards = !swapEntryExitCards;
+    _notify();
+  }
+
+  void dismissPendingAttention() {
+    if (pendingAttention == null) return;
+    pendingAttention = null;
+    _notify();
+  }
+
+  Future<void> toggleDemoMode(bool enabled, {int? cooldownSeconds = 30}) async {
+    try {
+      final res = await api.post('/api/admin/demo/toggle', {
+        'enabled': enabled,
+        'cooldown_seconds': cooldownSeconds,
+      });
+      if (res is Map) {
+        demoEnabled = res['enabled'] == true;
+        demoCooldownSeconds = res['cooldown_seconds'] is num
+            ? (res['cooldown_seconds'] as num).toInt()
+            : null;
+      }
+      pendingAttention = null;
+      _emitNotice(
+        demoEnabled
+            ? 'İzole Demo Modu başlatıldı (Gerçek verilere yazılmaz).'
+            : 'Demo Modu kapatıldı, gerçek sisteme dönüldü.',
+        demoEnabled ? NoticeLevel.warning : NoticeLevel.info,
+      );
+      _notify();
+      await refreshAll();
+    } catch (e) {
+      _emitNotice('Demo modu değiştirilemedi: $e', NoticeLevel.error);
+    }
+  }
+
+  Future<Map<String, dynamic>?> triggerCameraRead(String channel) async {
+    try {
+      final res = await api.post('/api/cameras/$channel/trigger-read', {});
+      if (res is Map) {
+        final map = Map<String, dynamic>.from(res);
+        if (map['ok'] == true) {
+          _emitNotice(
+            'Anlık okuma: ${plateDisplay(map['plate'] as String?)} (%${(toDouble(map['confidence']) * 100).round()})',
+            NoticeLevel.success,
+          );
+        } else {
+          _emitNotice(
+            (map['message'] ?? 'Plaka okunamadı.').toString(),
+            NoticeLevel.warning,
+          );
+        }
+        await _refreshCameras();
+        return map;
+      }
+    } catch (e) {
+      _emitNotice('$e', NoticeLevel.error);
+    }
+    return null;
+  }
+
+  Future<bool> swapSpecificCameraChannels(String fromCh, String toCh) async {
+    const channelKeys = {
+      'ENTRY': 'entry_rtsp_url',
+      'ENTRY_REAR': 'entry_rear_rtsp_url',
+      'EXIT': 'exit_rtsp_url',
+      'EXIT_REAR': 'exit_rear_rtsp_url',
+      'SIDE_LEFT': 'side_left_rtsp_url',
+      'SIDE_RIGHT': 'side_right_rtsp_url',
+    };
+    final f = fromCh.toUpperCase();
+    final t = toCh.toUpperCase();
+    final fk = channelKeys[f];
+    final tk = channelKeys[t];
+    if (fk == null || tk == null || f == t) return false;
+
+    final fv = settings[fk] ?? '${camerasStatus[f]?['source'] ?? ''}';
+    final tv = settings[tk] ?? '${camerasStatus[t]?['source'] ?? ''}';
+    try {
+      final res = await api.put('/api/admin/settings', {
+        'values': {fk: tv, tk: fv},
+      });
+      if (res is Map) {
+        settings = res.map((k, v) => MapEntry('$k', '${v ?? ''}'));
+      } else {
+        settings[fk] = tv;
+        settings[tk] = fv;
+      }
+      void clearSnap(String ch) {
+        if (ch == 'ENTRY') entrySnapshot = null;
+        if (ch == 'ENTRY_REAR') entryRearSnapshot = null;
+        if (ch == 'EXIT') exitSnapshot = null;
+        if (ch == 'EXIT_REAR') exitRearSnapshot = null;
+        if (ch == 'SIDE_LEFT') sideLeftSnapshot = null;
+        if (ch == 'SIDE_RIGHT') sideRightSnapshot = null;
+      }
+
+      clearSnap(f);
+      clearSnap(t);
+      _notify();
+      await _refreshCameras();
+      _emitNotice('Kamera kaynakları takas edildi ($f ⇄ $t).', NoticeLevel.info);
+      return true;
+    } catch (e) {
+      _emitNotice('Kamera takası başarısız: $e', NoticeLevel.error);
+      return false;
+    }
+  }
+
   void playCue(SoundCue cue) {
     if (soundEnabled) {
       SoundService.play(cue);
@@ -762,6 +878,19 @@ class ParkingProvider extends ChangeNotifier {
         }
         if (data['relay_io'] is Map) {
           relayIoStatus = Map<String, dynamic>.from(data['relay_io'] as Map);
+        }
+        if (data['demo'] is Map) {
+          final dm = Map<String, dynamic>.from(data['demo'] as Map);
+          demoEnabled = dm['enabled'] == true;
+          demoCooldownSeconds = dm['cooldown_seconds'] is num
+              ? (dm['cooldown_seconds'] as num).toInt()
+              : null;
+        }
+        if (data['pending_attention'] is Map) {
+          pendingAttention =
+              Map<String, dynamic>.from(data['pending_attention'] as Map);
+        } else {
+          pendingAttention = null;
         }
         _notify();
         refreshAll();
@@ -1210,6 +1339,16 @@ class ParkingProvider extends ChangeNotifier {
           _emitNotice('Paket profili güncellendi: $activeEditionLabel', NoticeLevel.info);
           _notify();
         }
+        break;
+
+      case 'DEMO_MODE_CHANGED':
+        demoEnabled = data['enabled'] == true;
+        demoCooldownSeconds = data['cooldown_seconds'] is num
+            ? (data['cooldown_seconds'] as num).toInt()
+            : null;
+        pendingAttention = null;
+        _notify();
+        refreshAll();
         break;
 
       case 'GUEST_PASSES_CHANGED':
@@ -1778,20 +1917,33 @@ class ParkingProvider extends ChangeNotifier {
       final exitHas = camerasStatus['EXIT']?['has_frame'] == true;
       final entryRearHas = camerasStatus['ENTRY_REAR']?['has_frame'] == true;
       final exitRearHas = camerasStatus['EXIT_REAR']?['has_frame'] == true;
+      final sideLeftHas = camerasStatus['SIDE_LEFT']?['has_frame'] == true;
+      final sideRightHas = camerasStatus['SIDE_RIGHT']?['has_frame'] == true;
       Uint8List? eBytes;
       Uint8List? xBytes;
       Uint8List? erBytes;
       Uint8List? xrBytes;
+      Uint8List? slBytes;
+      Uint8List? srBytes;
       if (entryHas) eBytes = await api.getBytes('/api/cameras/ENTRY/snapshot');
       if (exitHas) xBytes = await api.getBytes('/api/cameras/EXIT/snapshot');
       if (entryRearHas) erBytes = await api.getBytes('/api/cameras/ENTRY_REAR/snapshot');
       if (exitRearHas) xrBytes = await api.getBytes('/api/cameras/EXIT_REAR/snapshot');
+      if (sideLeftHas) slBytes = await api.getBytes('/api/cameras/SIDE_LEFT/snapshot');
+      if (sideRightHas) srBytes = await api.getBytes('/api/cameras/SIDE_RIGHT/snapshot');
       if (!_disposed &&
-          (eBytes != null || xBytes != null || erBytes != null || xrBytes != null)) {
+          (eBytes != null ||
+              xBytes != null ||
+              erBytes != null ||
+              xrBytes != null ||
+              slBytes != null ||
+              srBytes != null)) {
         if (eBytes != null) entrySnapshot = eBytes;
         if (xBytes != null) exitSnapshot = xBytes;
         if (erBytes != null) entryRearSnapshot = erBytes;
         if (xrBytes != null) exitRearSnapshot = xrBytes;
+        if (slBytes != null) sideLeftSnapshot = slBytes;
+        if (srBytes != null) sideRightSnapshot = srBytes;
         _notify();
       }
     } finally {
@@ -2052,6 +2204,8 @@ class ParkingProvider extends ChangeNotifier {
     bool isForeignPlate = false,
     String? keySlot,
     String? notes,
+    int? visitGroupId,
+    String? visitUnitLabel,
   }) async {
     final clean = isForeignPlate ? plate.trim().toUpperCase() : normalizeInput(plate);
     if (clean.length < 2) {
@@ -2064,6 +2218,9 @@ class ParkingProvider extends ChangeNotifier {
         'is_foreign_plate': isForeignPlate,
         if (keySlot != null && keySlot.trim().isNotEmpty) 'key_slot': keySlot.trim(),
         if (notes != null && notes.trim().isNotEmpty) 'notes': notes.trim(),
+        'visit_group_id': ?visitGroupId,
+        if (visitUnitLabel != null && visitUnitLabel.trim().isNotEmpty)
+          'visit_unit_label': visitUnitLabel.trim(),
       });
       await Future.wait([refreshActive(), refreshStats(), refreshRecent()]);
       return true;
@@ -2230,12 +2387,21 @@ class ParkingProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> manualOpenBarrier(String gate, {String? plate, String? notes}) async {
+  Future<void> manualOpenBarrier(
+    String gate, {
+    String? plate,
+    String? notes,
+    int? visitGroupId,
+    String? visitUnitLabel,
+  }) async {
     try {
       await api.post('/api/barrier/$gate/open', {
         if (plate != null && normalizeInput(plate).isNotEmpty)
           'plate_number': normalizeInput(plate),
         if (notes != null && notes.trim().isNotEmpty) 'notes': notes.trim(),
+        'visit_group_id': ?visitGroupId,
+        if (visitUnitLabel != null && visitUnitLabel.trim().isNotEmpty)
+          'visit_unit_label': visitUnitLabel.trim(),
       });
       await Future.wait([refreshRecent(), refreshStats()]);
     } catch (e) {

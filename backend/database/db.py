@@ -5,8 +5,13 @@ yoksa otomatik oluşturulur, mevcut tablolardaki eksik kolonlar güvenli biçimd
 """
 from __future__ import annotations
 
+import atexit
 import logging
+import os
+import shutil
 import sqlite3
+import threading
+import time as pytime
 from datetime import datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -39,6 +44,7 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.pool import NullPool
 
 import config
 
@@ -117,12 +123,18 @@ parking_sessions = Table(
     Column("exit_image_path", String(255), nullable=True),
     Column("entry_rear_image_path", String(255), nullable=True),
     Column("exit_rear_image_path", String(255), nullable=True),
+    Column("entry_left_image_path", String(255), nullable=True),
+    Column("entry_right_image_path", String(255), nullable=True),
+    Column("exit_left_image_path", String(255), nullable=True),
+    Column("exit_right_image_path", String(255), nullable=True),
     Column("entry_rear_plate", String(20), nullable=True),
     Column("exit_rear_plate", String(20), nullable=True),
     Column("dual_verified", Boolean, nullable=False, server_default=false()),
     Column("subscriber_id", Integer, nullable=True, index=True),
     Column("shift_id", PK_BIGINT, nullable=True, index=True),
     Column("key_slot", String(30), nullable=True),
+    Column("visit_group_id", Integer, nullable=True, index=True),
+    Column("visit_unit_label", String(120), nullable=True),
     Column("is_foreign_plate", Boolean, nullable=False, server_default=false()),
     Column("country_code", String(8), nullable=False, server_default=text("'TR'")),
     Column(
@@ -662,6 +674,10 @@ DEFAULT_SETTINGS = {
     "receipt_auto_print": "0",
     "entry_rear_rtsp_url": "",
     "exit_rear_rtsp_url": "",
+    "side_cameras_enabled": "0",
+    "side_cameras_gate": "BOTH",
+    "side_left_rtsp_url": "",
+    "side_right_rtsp_url": "",
     "dual_camera_fusion_window_seconds": "8",
     "dual_camera_auto_correct": "1",
     "media_center_enabled": "0",
@@ -750,6 +766,10 @@ def _ensure_columns(eng: Engine) -> None:
             ("country_code", "VARCHAR(8) NOT NULL DEFAULT 'TR'", "VARCHAR(8) NOT NULL DEFAULT 'TR'"),
             ("entry_rear_image_path", "VARCHAR(255) NULL", "VARCHAR(255) NULL"),
             ("exit_rear_image_path", "VARCHAR(255) NULL", "VARCHAR(255) NULL"),
+            ("entry_left_image_path", "VARCHAR(255) NULL", "VARCHAR(255) NULL"),
+            ("entry_right_image_path", "VARCHAR(255) NULL", "VARCHAR(255) NULL"),
+            ("exit_left_image_path", "VARCHAR(255) NULL", "VARCHAR(255) NULL"),
+            ("exit_right_image_path", "VARCHAR(255) NULL", "VARCHAR(255) NULL"),
             ("entry_rear_plate", "VARCHAR(20) NULL", "VARCHAR(20) NULL"),
             ("exit_rear_plate", "VARCHAR(20) NULL", "VARCHAR(20) NULL"),
             ("dual_verified", "BOOLEAN NOT NULL DEFAULT FALSE", "BOOLEAN NOT NULL DEFAULT 0"),
@@ -764,6 +784,8 @@ def _ensure_columns(eng: Engine) -> None:
             ("exit_deadline", "DATETIME NULL", "DATETIME NULL"),
             ("pos_tx_id", "VARCHAR(64) NULL", "VARCHAR(64) NULL"),
             ("tax_id", "VARCHAR(11) NULL", "VARCHAR(11) NULL"),
+            ("visit_group_id", "INT NULL", "INTEGER NULL"),
+            ("visit_unit_label", "VARCHAR(120) NULL", "VARCHAR(120) NULL"),
         ],
         "barrier_logs": [
             ("image_path", "VARCHAR(255) NULL", "VARCHAR(255) NULL"),
@@ -951,8 +973,14 @@ def init_db() -> Engine:
 
     metadata.create_all(engine)
     _ensure_columns(engine)
+    _seed_defaults(engine)
+    log.info("Veritabanı hazır: %s", engine.url.render_as_string(hide_password=True))
+    return engine
 
-    with engine.begin() as conn:
+
+def _seed_defaults(eng: Engine) -> None:
+    """Varsayılan tarife, paket ve sistem ayarlarını güvenli biçimde tohumlar."""
+    with eng.begin() as conn:
         tariff_count = conn.execute(select(func.count()).select_from(tariffs)).scalar_one()
         if tariff_count == 0:
             conn.execute(insert(tariffs), DEFAULT_TARIFFS)
@@ -1002,8 +1030,193 @@ def init_db() -> Engine:
                 insert(system_settings),
                 {"setting_key": "app_installed_version", "setting_value": config.APP_VERSION},
             )
-    log.info("Veritabanı hazır: %s", engine.url.render_as_string(hide_password=True))
-    return engine
+
+
+# ------------------------------------------------------------------ İzole Demo Modu
+_demo_lock = threading.RLock()
+_prod_engine: Engine | None = None
+_demo_engine: Engine | None = None
+_demo_db_path: Path | None = None
+_demo_captures_rel: str = ""
+_demo_captures_dir: Path | None = None
+_demo_pid: int | None = None
+
+
+def is_demo_mode() -> bool:
+    with _demo_lock:
+        return _demo_engine is not None and engine is _demo_engine
+
+
+def demo_captures_rel_prefix() -> str:
+    with _demo_lock:
+        return _demo_captures_rel if is_demo_mode() else ""
+
+
+def demo_captures_dir() -> Path | None:
+    with _demo_lock:
+        return _demo_captures_dir if is_demo_mode() else None
+
+
+def get_demo_state() -> dict:
+    with _demo_lock:
+        active = is_demo_mode()
+        return {
+            "enabled": active,
+            "pid": _demo_pid if active else None,
+            "db_file": str(_demo_db_path) if (active and _demo_db_path) else "",
+            "captures_dir": str(_demo_captures_dir) if (active and _demo_captures_dir) else "",
+        }
+
+
+def _delete_with_retry(target: Path, is_dir: bool = False) -> None:
+    for attempt in range(7):
+        if not target.exists():
+            return
+        try:
+            if is_dir:
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+            return
+        except (PermissionError, OSError):
+            pytime.sleep(0.08 * (attempt + 1))
+
+
+def _dispose_demo_artifacts() -> None:
+    global _demo_engine, _demo_db_path, _demo_captures_rel, _demo_captures_dir, _demo_pid
+    eng = _demo_engine
+    db_path = _demo_db_path
+    cap_dir = _demo_captures_dir
+    _demo_engine = None
+    _demo_db_path = None
+    _demo_captures_rel = ""
+    _demo_captures_dir = None
+    _demo_pid = None
+
+    if eng is not None:
+        try:
+            eng.dispose()
+        except Exception:
+            pass
+
+    if db_path is not None:
+        _delete_with_retry(db_path, is_dir=False)
+        for suffix in ("-wal", "-shm", "-journal"):
+            _delete_with_retry(Path(str(db_path) + suffix), is_dir=False)
+
+    if cap_dir is not None:
+        _delete_with_retry(cap_dir, is_dir=True)
+
+
+def _demo_base_dir() -> Path:
+    try:
+        u = make_url(config.DATABASE_URL)
+        if u.drivername.startswith("sqlite") and u.database and u.database != ":memory:":
+            return Path(u.database).resolve().parent
+    except Exception:
+        pass
+    return config.STORAGE_DIR
+
+
+def enter_demo_sandbox(copy_settings: bool = True) -> dict:
+    """PID-izole geçici SQLite sandbox DB (`NullPool`) ve `_demo_<pid>` capture klasörü açar."""
+    global engine, _prod_engine, _demo_engine, _demo_db_path, _demo_captures_rel, _demo_captures_dir, _demo_pid
+    with _demo_lock:
+        if is_demo_mode():
+            return get_demo_state()
+
+        if engine is None:
+            init_db()
+        _prod_engine = engine
+
+        prod_settings: dict[str, str] = {}
+        if copy_settings and _prod_engine is not None:
+            try:
+                with _prod_engine.connect() as conn:
+                    rows = conn.execute(
+                        select(system_settings.c.setting_key, system_settings.c.setting_value)
+                    ).all()
+                    prod_settings = {str(k): str(v) for k, v in rows}
+            except Exception as exc:
+                log.warning("Demo sandbox ayarları kopyalanamadı: %s", exc)
+
+        pid = os.getpid()
+        base_dir = _demo_base_dir()
+        base_dir.mkdir(parents=True, exist_ok=True)
+        demo_db = base_dir / f"demo_sandbox_{pid}.db"
+        cap_rel = f"_demo_{pid}"
+        cap_dir = config.CAPTURES_DIR / cap_rel
+
+        _delete_with_retry(demo_db, is_dir=False)
+        for suffix in ("-wal", "-shm", "-journal"):
+            _delete_with_retry(Path(str(demo_db) + suffix), is_dir=False)
+        _delete_with_retry(cap_dir, is_dir=True)
+        cap_dir.mkdir(parents=True, exist_ok=True)
+
+        demo_eng = create_engine(
+            f"sqlite:///{demo_db.as_posix()}",
+            future=True,
+            poolclass=NullPool,
+            connect_args={"check_same_thread": False, "timeout": 30},
+        )
+
+        @event.listens_for(demo_eng, "connect")
+        def _configure_demo_sqlite(dbapi_conn, _conn_record):
+            cursor = dbapi_conn.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=DELETE")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+                cursor.execute("PRAGMA busy_timeout=5000")
+                cursor.execute("PRAGMA foreign_keys=ON")
+            finally:
+                cursor.close()
+
+        metadata.create_all(demo_eng)
+        _ensure_columns(demo_eng)
+        _seed_defaults(demo_eng)
+
+        if prod_settings:
+            with demo_eng.begin() as conn:
+                existing_keys = {r[0] for r in conn.execute(select(system_settings.c.setting_key))}
+                for k, v in prod_settings.items():
+                    if k == "app_installed_version":
+                        continue
+                    if k in existing_keys:
+                        conn.execute(
+                            system_settings.update()
+                            .where(system_settings.c.setting_key == k)
+                            .values(setting_value=v)
+                        )
+                    else:
+                        conn.execute(
+                            insert(system_settings),
+                            {"setting_key": k, "setting_value": v},
+                        )
+
+        _demo_engine = demo_eng
+        _demo_db_path = demo_db
+        _demo_captures_rel = cap_rel
+        _demo_captures_dir = cap_dir
+        _demo_pid = pid
+        engine = demo_eng
+        log.warning("İzole DEMO modu başlatıldı: db=%s captures=%s", demo_db, cap_dir)
+        return get_demo_state()
+
+
+def exit_demo_sandbox() -> dict:
+    """Demo sandbox veritabanını/fotoğraflarını temizleyip gerçek DB'ye döner."""
+    global engine
+    with _demo_lock:
+        if not is_demo_mode():
+            return get_demo_state()
+        if _prod_engine is not None:
+            engine = _prod_engine
+        _dispose_demo_artifacts()
+        log.warning("DEMO modundan çıkıldı; gerçek veritabanına dönüldü.")
+        return get_demo_state()
+
+
+atexit.register(_dispose_demo_artifacts)
 
 
 def backup_sqlite_db(backup_dir: Path, label: str = "pre_upgrade") -> Path | None:

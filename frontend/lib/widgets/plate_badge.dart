@@ -5,22 +5,25 @@ import '../core/formatters.dart';
 /// Türk ve yabancı ülke plakaları biçiminde yüksek kontrastlı rozet.
 class PlateBadge extends StatelessWidget {
   final String plate;
-  final String countryCode;
+  final String? countryCode;
   final bool isForeign;
   final bool large;
 
   const PlateBadge({
     super.key,
     required this.plate,
-    this.countryCode = 'TR',
+    this.countryCode,
     this.isForeign = false,
     this.large = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    final cleaned = countryCode.trim().toUpperCase();
-    final code = cleaned.isNotEmpty ? cleaned : (isForeign ? 'INT' : 'TR');
+    final effectiveForeign = isForeign || (plate.trim().isNotEmpty && !isTurkishPlate(plate));
+    final cleaned = (countryCode ?? '').trim().toUpperCase();
+    final code = cleaned.isNotEmpty
+        ? (effectiveForeign && cleaned == 'TR' ? 'INT' : cleaned)
+        : (effectiveForeign ? 'INT' : 'TR');
     final isWideCode = code.length >= 3;
     final stripWidth = isWideCode ? (large ? 30.0 : 22.0) : (large ? 24.0 : 17.0);
     final height = large ? 42.0 : 28.0;

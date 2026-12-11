@@ -11,7 +11,7 @@ from sqlalchemy import and_, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from core import edition_manager
-from core.anpr_engine import format_plate, normalize_foreign_plate, normalize_plate
+from core.anpr_engine import format_plate, is_valid_plate, normalize_foreign_plate, normalize_manual_plate, normalize_plate
 from core.parking_service import now_local
 from database import db
 from state import ctx
@@ -42,7 +42,7 @@ def _emit(event: str, data: Any):
 
 
 def _normalize_any_plate(raw: str) -> str:
-    norm = normalize_plate(raw) or normalize_foreign_plate(raw)
+    norm = normalize_manual_plate(raw, allow_foreign=True)
     if norm is None:
         raise ValueError(f"Geçersiz plaka formatı: {raw}")
     return norm
@@ -52,7 +52,7 @@ def _normalize_any_plate(raw: str) -> str:
 class BlockIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     block_type: Literal["RESIDENCE", "COMMERCIAL"] = "RESIDENCE"
-    default_quota: int = Field(1, ge=1, le=500)
+    default_quota: int = Field(1, ge=0, le=500)
     default_overflow_policy: Literal["HOURLY_TARIFF", "BLOCK_ENTRY"] = "BLOCK_ENTRY"
     sort_order: int = Field(0, ge=0, le=9999)
     is_active: bool = True
@@ -65,11 +65,15 @@ class BlockIn(BaseModel):
         return self
 
 
+class BlockUpdateIn(BlockIn):
+    apply_to_existing_units: bool = True
+
+
 class BulkUnitsIn(BaseModel):
     prefix: str = Field("Daire", max_length=32)
     start_no: int = Field(1, ge=1, le=9999)
     end_no: int = Field(10, ge=1, le=9999)
-    max_concurrent_vehicles: Optional[int] = Field(default=None, ge=1, le=500)
+    max_concurrent_vehicles: Optional[int] = Field(default=None, ge=0, le=500)
     overflow_policy: Optional[Literal["HOURLY_TARIFF", "BLOCK_ENTRY"]] = None
 
     @model_validator(mode="after")
@@ -100,7 +104,8 @@ def _load_blocks_with_stats(conn) -> list[dict]:
         d = dict(b._mapping)
         d["id"] = bid
         d["is_active"] = bool(d["is_active"])
-        d["default_quota"] = int(d.get("default_quota") or 1)
+        raw_dq = d.get("default_quota")
+        d["default_quota"] = 1 if raw_dq is None else max(0, int(raw_dq))
         d["sort_order"] = int(d.get("sort_order") or 0)
         d["unit_count"] = len(units)
         d["member_count"] = sum(int(u.get("member_count") or 0) for u in units)
@@ -131,12 +136,22 @@ def create_block(body: BlockIn):
 
 
 @router.put("/blocks/{block_id}", dependencies=_pool_deps)
-def update_block(block_id: int, body: BlockIn):
+def update_block(block_id: int, body: BlockUpdateIn):
+    block_vals = body.model_dump(exclude={"apply_to_existing_units"})
     try:
         with _engine().begin() as conn:
-            res = conn.execute(update(SB).where(SB.c.id == block_id).values(**body.model_dump()))
+            res = conn.execute(update(SB).where(SB.c.id == block_id).values(**block_vals))
             if res.rowcount == 0:
                 raise HTTPException(404, "Blok bulunamadı")
+            if body.apply_to_existing_units:
+                conn.execute(
+                    update(SG)
+                    .where(SG.c.block_id == block_id)
+                    .values(
+                        max_concurrent_vehicles=body.default_quota,
+                        overflow_policy=body.default_overflow_policy,
+                    )
+                )
             updated = next(b for b in _load_blocks_with_stats(conn) if b["id"] == block_id)
     except IntegrityError as exc:
         raise HTTPException(409, f"'{body.name}' bloğu zaten kayıtlı.") from exc
@@ -171,7 +186,12 @@ def bulk_create_units(block_id: int, body: BulkUnitsIn):
         existing_names = {(r.name or "").strip().lower() for r in existing_rows}
 
         g_type = "RESIDENCE_UNIT" if (blk.block_type or "").upper() == "RESIDENCE" else "CORPORATE"
-        quota = int(body.max_concurrent_vehicles or blk.default_quota or 1)
+        if body.max_concurrent_vehicles is not None:
+            quota = int(body.max_concurrent_vehicles)
+        elif blk.default_quota is not None:
+            quota = int(blk.default_quota)
+        else:
+            quota = 1
         policy = (body.overflow_policy or blk.default_overflow_policy or "BLOCK_ENTRY").upper()
 
         rows_to_insert: list[dict[str, Any]] = []
@@ -207,7 +227,7 @@ class GroupIn(BaseModel):
     block_id: Optional[int] = Field(default=None, ge=1)
     unit_no: Optional[str] = Field(default=None, max_length=32)
     group_type: Literal["RESIDENCE_UNIT", "CORPORATE"] = "CORPORATE"
-    max_concurrent_vehicles: int = Field(1, ge=1, le=500)
+    max_concurrent_vehicles: int = Field(1, ge=0, le=500)
     overflow_policy: Literal["HOURLY_TARIFF", "BLOCK_ENTRY"] = "HOURLY_TARIFF"
     contact_name: Optional[str] = Field(default=None, max_length=100)
     contact_phone: Optional[str] = Field(default=None, max_length=25)
@@ -270,15 +290,43 @@ def _load_groups_with_occupancy(
     ).all()
     members_by_group: dict[int, list[dict]] = {gid: [] for gid in gids}
     sub_to_group: dict[int, int] = {}
+    sub_ids_list = [int(sr.id) for sr in sub_rows]
+    extra_by_sub: dict[int, list[dict]] = {}
+    if sub_ids_list:
+        extra_rows = conn.execute(
+            select(
+                SP.c.id,
+                SP.c.subscriber_id,
+                SP.c.plate_number,
+                SP.c.plate_type,
+                SP.c.is_active,
+            )
+            .where(and_(SP.c.subscriber_id.in_(sub_ids_list), SP.c.plate_type != "PRIMARY"))
+            .order_by(SP.c.id)
+        ).all()
+        for er in extra_rows:
+            extra_by_sub.setdefault(int(er.subscriber_id), []).append(
+                {
+                    "id": int(er.id),
+                    "plate_number": er.plate_number,
+                    "plate_display": format_plate(er.plate_number),
+                    "plate_type": er.plate_type,
+                    "is_active": bool(er.is_active),
+                    "is_foreign_plate": not is_valid_plate(er.plate_number),
+                }
+            )
     for sr in sub_rows:
         gid = int(sr.group_id)
-        sub_to_group[int(sr.id)] = gid
+        sub_id = int(sr.id)
+        sub_to_group[sub_id] = gid
         is_indef = bool(getattr(sr, "is_indefinite", False))
         members_by_group.setdefault(gid, []).append(
             {
-                "id": int(sr.id),
+                "id": sub_id,
                 "plate_number": sr.plate_number,
                 "plate_display": format_plate(sr.plate_number),
+                "is_foreign_plate": not is_valid_plate(sr.plate_number),
+                "extra_plates": extra_by_sub.get(sub_id, []),
                 "owner_name": sr.owner_name or "",
                 "phone": sr.phone or "",
                 "is_active": bool(sr.is_active),
@@ -292,18 +340,22 @@ def _load_groups_with_occupancy(
     active_by_group: dict[int, list[dict]] = {gid: [] for gid in gids}
     if sub_to_group:
         sess_rows = conn.execute(
-            select(PS.c.id, PS.c.plate_number, PS.c.entry_time, PS.c.subscriber_id)
+            select(PS.c.id, PS.c.plate_number, PS.c.entry_time, PS.c.subscriber_id, PS.c.is_foreign_plate, PS.c.country_code)
             .where(and_(PS.c.status == "ACTIVE", PS.c.subscriber_id.in_(list(sub_to_group.keys()))))
             .order_by(PS.c.entry_time.desc())
         ).all()
         for ar in sess_rows:
             gid = sub_to_group.get(int(ar.subscriber_id))
             if gid is not None:
+                is_for = bool(getattr(ar, "is_foreign_plate", False))
+                cc = getattr(ar, "country_code", None) or ("INT" if is_for else "TR")
                 active_by_group.setdefault(gid, []).append(
                     {
                         "session_id": int(ar.id),
                         "plate_number": ar.plate_number,
                         "plate_display": format_plate(ar.plate_number),
+                        "is_foreign_plate": is_for,
+                        "country_code": cc,
                         "entry_time": ar.entry_time.isoformat() if ar.entry_time else None,
                     }
                 )
@@ -320,7 +372,8 @@ def _load_groups_with_occupancy(
         d["block_name"] = block_names.get(int(bid)) if bid is not None else None
         d["unit_no"] = getattr(g, "unit_no", None)
         d["is_active"] = bool(d["is_active"])
-        d["max_concurrent_vehicles"] = int(d.get("max_concurrent_vehicles") or 1)
+        raw_mc = d.get("max_concurrent_vehicles")
+        d["max_concurrent_vehicles"] = 1 if raw_mc is None else max(0, int(raw_mc))
         d["member_count"] = len(members)
         d["active_member_count"] = sum(1 for m in members if m.get("is_active"))
         d["members"] = members
@@ -411,7 +464,7 @@ def bulk_add_group_plates(group_id: int, body: BulkGroupPlatesIn):
     normalized: list[str] = []
     seen_norm: set[str] = set()
     for item in cleaned_raw:
-        norm = normalize_plate(item)
+        norm = normalize_manual_plate(item, allow_foreign=True)
         if norm is None:
             invalid.append(item)
             continue

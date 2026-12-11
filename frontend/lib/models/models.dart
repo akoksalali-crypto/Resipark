@@ -9,6 +9,9 @@ class ActiveSession {
   final double estimatedFee;
   final bool isSubscriber;
   final String? entryImage;
+  final String? entryRearImage;
+  final String? entryLeftImage;
+  final String? entryRightImage;
   final double? confidence;
   final String? keySlot;
   final bool isForeignPlate;
@@ -31,6 +34,8 @@ class ActiveSession {
   final double dayFee;
   final double nightFee;
   final String breakdownText;
+  final int? visitGroupId;
+  final String? visitUnitLabel;
   final bool hasGuestPass;
   final String? guestPassHost;
   final String? guestPassType;
@@ -44,6 +49,9 @@ class ActiveSession {
     required this.estimatedFee,
     required this.isSubscriber,
     this.entryImage,
+    this.entryRearImage,
+    this.entryLeftImage,
+    this.entryRightImage,
     this.confidence,
     this.keySlot,
     this.isForeignPlate = false,
@@ -66,6 +74,8 @@ class ActiveSession {
     this.dayFee = 0,
     this.nightFee = 0,
     this.breakdownText = '',
+    this.visitGroupId,
+    this.visitUnitLabel,
     this.hasGuestPass = false,
     this.guestPassHost,
     this.guestPassType,
@@ -80,6 +90,9 @@ class ActiveSession {
         estimatedFee: fmt.toDouble(j['estimated_fee']),
         isSubscriber: j['is_subscriber'] == true,
         entryImage: j['entry_image_path'] as String?,
+        entryRearImage: j['entry_rear_image_path'] as String?,
+        entryLeftImage: j['entry_left_image_path'] as String?,
+        entryRightImage: j['entry_right_image_path'] as String?,
         confidence: j['confidence'] == null ? null : fmt.toDouble(j['confidence']),
         keySlot: j['key_slot'] as String?,
         isForeignPlate: j['is_foreign_plate'] == true,
@@ -107,6 +120,8 @@ class ActiveSession {
         dayFee: fmt.toDouble(j['day_fee']),
         nightFee: fmt.toDouble(j['night_fee']),
         breakdownText: (j['breakdown_text'] ?? '').toString(),
+        visitGroupId: j['visit_group_id'] == null ? null : fmt.toInt(j['visit_group_id']),
+        visitUnitLabel: j['visit_unit_label'] as String?,
         hasGuestPass: j['has_guest_pass'] == true,
         guestPassHost: j['guest_pass_host'] as String?,
         guestPassType: j['guest_pass_type'] as String?,

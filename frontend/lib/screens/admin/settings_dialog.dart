@@ -6,13 +6,15 @@ import 'package:provider/provider.dart';
 import '../../core/sound_service.dart';
 import '../../core/theme.dart';
 import '../../state/parking_provider.dart';
+import '../../widgets/expandable_panel_modal.dart';
 import '../../widgets/pin_dialog.dart';
 import '../../widgets/qr_code_dialog.dart';
 import 'camera_wizard_dialog.dart';
 
 class SettingsDialog extends StatefulWidget {
   final VoidCallback onClose;
-  const SettingsDialog({super.key, required this.onClose});
+  final bool isExpanded;
+  const SettingsDialog({super.key, required this.onClose, this.isExpanded = false});
 
   @override
   State<SettingsDialog> createState() => _SettingsDialogState();
@@ -23,6 +25,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
   final _entryRearRtsp = TextEditingController();
   final _exitRtsp = TextEditingController();
   final _exitRearRtsp = TextEditingController();
+  final _sideLeftRtsp = TextEditingController();
+  final _sideRightRtsp = TextEditingController();
   final _fusionWindow = TextEditingController();
   final _entryPort = TextEditingController();
   final _exitPort = TextEditingController();
@@ -122,6 +126,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
   bool _foreignPlateLpr = true;
   bool _entryOnlyRegistered = true;
   bool _dualAutoCorrect = true;
+  bool _sideCamerasEnabled = false;
+  String _sideCamerasGate = 'BOTH';
   String _activeEdition = 'RESIDENCE';
   bool _featPaidTariffs = false;
   bool _featKiosk = false;
@@ -138,11 +144,15 @@ class _SettingsDialogState extends State<SettingsDialog> {
   bool _testingEntryRear = false;
   bool _testingExit = false;
   bool _testingExitRear = false;
+  bool _testingSideLeft = false;
+  bool _testingSideRight = false;
   bool _showWizard = false;
   Map<String, dynamic>? _entryTestRes;
   Map<String, dynamic>? _entryRearTestRes;
   Map<String, dynamic>? _exitTestRes;
   Map<String, dynamic>? _exitRearTestRes;
+  Map<String, dynamic>? _sideLeftTestRes;
+  Map<String, dynamic>? _sideRightTestRes;
 
   @override
   void initState() {
@@ -159,6 +169,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
       _entryRearRtsp,
       _exitRtsp,
       _exitRearRtsp,
+      _sideLeftRtsp,
+      _sideRightRtsp,
       _fusionWindow,
       _entryPort,
       _exitPort,
@@ -224,6 +236,13 @@ class _SettingsDialogState extends State<SettingsDialog> {
       _entryRearRtsp.text = '${s['entry_rear_rtsp_url'] ?? ''}';
       _exitRtsp.text = '${s['exit_rtsp_url'] ?? ''}';
       _exitRearRtsp.text = '${s['exit_rear_rtsp_url'] ?? ''}';
+      _sideLeftRtsp.text = '${s['side_left_rtsp_url'] ?? ''}';
+      _sideRightRtsp.text = '${s['side_right_rtsp_url'] ?? ''}';
+      _sideCamerasEnabled = '${s['side_cameras_enabled'] ?? '0'}' == '1';
+      _sideCamerasGate = '${s['side_cameras_gate'] ?? 'BOTH'}'.toUpperCase();
+      if (!{'BOTH', 'ENTRY', 'EXIT'}.contains(_sideCamerasGate)) {
+        _sideCamerasGate = 'BOTH';
+      }
       _fusionWindow.text = '${s['dual_camera_fusion_window_seconds'] ?? '8'}';
       _dualAutoCorrect = '${s['dual_camera_auto_correct'] ?? '1'}' != '0';
       _entryPort.text = '${s['entry_relay_port'] ?? 'COM3'}';
@@ -423,6 +442,10 @@ class _SettingsDialogState extends State<SettingsDialog> {
           'entry_rear_rtsp_url': _entryRearRtsp.text.trim(),
           'exit_rtsp_url': _exitRtsp.text.trim(),
           'exit_rear_rtsp_url': _exitRearRtsp.text.trim(),
+          'side_cameras_enabled': _sideCamerasEnabled ? '1' : '0',
+          'side_cameras_gate': _sideCamerasGate,
+          'side_left_rtsp_url': _sideLeftRtsp.text.trim(),
+          'side_right_rtsp_url': _sideRightRtsp.text.trim(),
           'dual_camera_fusion_window_seconds': _fusionWindow.text.trim(),
           'dual_camera_auto_correct': _dualAutoCorrect ? '1' : '0',
           'lpr_enabled': _lprEnabled ? '1' : '0',
@@ -831,6 +854,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
       'ENTRY' => _entryRtsp.text.trim(),
       'ENTRY_REAR' => _entryRearRtsp.text.trim(),
       'EXIT_REAR' => _exitRearRtsp.text.trim(),
+      'SIDE_LEFT' => _sideLeftRtsp.text.trim(),
+      'SIDE_RIGHT' => _sideRightRtsp.text.trim(),
       _ => _exitRtsp.text.trim(),
     };
     if (source.isEmpty) return;
@@ -847,6 +872,14 @@ class _SettingsDialogState extends State<SettingsDialog> {
         case 'EXIT_REAR':
           _testingExitRear = true;
           _exitRearTestRes = null;
+          break;
+        case 'SIDE_LEFT':
+          _testingSideLeft = true;
+          _sideLeftTestRes = null;
+          break;
+        case 'SIDE_RIGHT':
+          _testingSideRight = true;
+          _sideRightTestRes = null;
           break;
         default:
           _testingExit = true;
@@ -872,6 +905,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
           case 'EXIT_REAR':
             _exitRearTestRes = map;
             break;
+          case 'SIDE_LEFT':
+            _sideLeftTestRes = map;
+            break;
+          case 'SIDE_RIGHT':
+            _sideRightTestRes = map;
+            break;
           default:
             _exitTestRes = map;
         }
@@ -890,6 +929,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
           case 'EXIT_REAR':
             _exitRearTestRes = errMap;
             break;
+          case 'SIDE_LEFT':
+            _sideLeftTestRes = errMap;
+            break;
+          case 'SIDE_RIGHT':
+            _sideRightTestRes = errMap;
+            break;
           default:
             _exitTestRes = errMap;
         }
@@ -906,6 +951,12 @@ class _SettingsDialogState extends State<SettingsDialog> {
               break;
             case 'EXIT_REAR':
               _testingExitRear = false;
+              break;
+            case 'SIDE_LEFT':
+              _testingSideLeft = false;
+              break;
+            case 'SIDE_RIGHT':
+              _testingSideRight = false;
               break;
             default:
               _testingExit = false;
@@ -957,10 +1008,32 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   ),
                 ),
                 const SizedBox(width: 6),
+                if (!widget.isExpanded) ...[
+                  IconButton(
+                    tooltip: 'Tam Ekran / Geniş Görünüm',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.open_in_full, size: 17),
+                    onPressed: () async {
+                      final prov = context.read<ParkingProvider>();
+                      await showExpandedPanelModal<void>(
+                        context: context,
+                        provider: prov,
+                        maxWidth: double.infinity,
+                        maxHeight: double.infinity,
+                        builder: (dlgCtx) => SettingsDialog(
+                          isExpanded: true,
+                          onClose: () => Navigator.of(dlgCtx).pop(),
+                        ),
+                      );
+                      if (mounted) await _load();
+                    },
+                  ),
+                  const SizedBox(width: 4),
+                ],
                 IconButton(
-                  tooltip: 'Kapat',
+                  tooltip: widget.isExpanded ? 'Küçült' : 'Kapat',
                   visualDensity: VisualDensity.compact,
-                  icon: const Icon(Icons.close),
+                  icon: Icon(widget.isExpanded ? Icons.close_fullscreen : Icons.close),
                   onPressed: widget.onClose,
                 ),
               ],
@@ -1086,6 +1159,68 @@ class _SettingsDialogState extends State<SettingsDialog> {
                                   subtitle: 'Aktifken yalnızca kayıtlı sakin, VIP ve aktif misafir araçlarında giriş rölesi tetiklenir; kayıtsız plakalar engellenir.',
                                   onChanged: (v) =>
                                       setState(() => _entryOnlyRegistered = v),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+
+                          _SettingsSectionCard(
+                            title: 'Yedek Delil Kameraları (Sol & Sağ Yan — 360°)',
+                            trailing: OutlinedButton.icon(
+                              onPressed: () => setState(() {
+                                final tmp = _sideLeftRtsp.text;
+                                _sideLeftRtsp.text = _sideRightRtsp.text;
+                                _sideRightRtsp.text = tmp;
+                                _sideLeftTestRes = null;
+                                _sideRightTestRes = null;
+                              }),
+                              icon: const Icon(Icons.swap_horiz, size: 16),
+                              label: const Text('Sol ⇄ Sağ Takas'),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                _SettingsSwitch(
+                                  value: _sideCamerasEnabled,
+                                  title: 'Sol & Sağ Yan Delil Kameralarını Aktifleştir (OCR Kapalı)',
+                                  subtitle: 'Yalnızca giriş/çıkış anında kanıt fotoğrafı çeker; plaka okuma yapmaz.',
+                                  onChanged: (v) => setState(() => _sideCamerasEnabled = v),
+                                ),
+                                const SizedBox(height: 8),
+                                InputDecorator(
+                                  decoration: const InputDecoration(labelText: 'Çekim Kapsamı'),
+                                  child: DropdownButtonHideUnderline(
+                                    child: DropdownButton<String>(
+                                      isDense: true,
+                                      isExpanded: true,
+                                      value: _sideCamerasGate,
+                                      items: const [
+                                        DropdownMenuItem(value: 'BOTH', child: Text('Giriş + Çıkış')),
+                                        DropdownMenuItem(value: 'ENTRY', child: Text('Sadece Giriş')),
+                                        DropdownMenuItem(value: 'EXIT', child: Text('Sadece Çıkış')),
+                                      ],
+                                      onChanged: (v) => setState(() => _sideCamerasGate = v ?? 'BOTH'),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                _buildCameraRow(
+                                  controller: _sideLeftRtsp,
+                                  label: 'Sol Yan Kamera (RTSP - Opsiyonel)',
+                                  testing: _testingSideLeft,
+                                  iconColor: AppColors.blue,
+                                  result: _sideLeftTestRes,
+                                  onTest: () => _testCamera('SIDE_LEFT'),
+                                ),
+                                const SizedBox(height: 8),
+                                _buildCameraRow(
+                                  controller: _sideRightRtsp,
+                                  label: 'Sağ Yan Kamera (RTSP - Opsiyonel)',
+                                  testing: _testingSideRight,
+                                  iconColor: AppColors.blue,
+                                  result: _sideRightTestRes,
+                                  onTest: () => _testCamera('SIDE_RIGHT'),
                                 ),
                               ],
                             ),
@@ -3033,7 +3168,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     return Stack(
       fit: StackFit.expand,
       children: [
-        settingsCard,
+        Offstage(offstage: _showWizard, child: settingsCard),
         if (_showWizard)
           Positioned.fill(
             child: CameraWizardDialog(
@@ -3041,28 +3176,48 @@ class _SettingsDialogState extends State<SettingsDialog> {
               initialEntryRearUrl: _entryRearRtsp.text.trim(),
               initialExitUrl: _exitRtsp.text.trim(),
               initialExitRearUrl: _exitRearRtsp.text.trim(),
+              initialSideLeftUrl: _sideLeftRtsp.text.trim(),
+              initialSideRightUrl: _sideRightRtsp.text.trim(),
               onCancel: () => setState(() => _showWizard = false),
-              onApply: (picked) => setState(() {
-                if ((picked['entry'] ?? '').isNotEmpty) {
-                  _entryRtsp.text = picked['entry']!;
-                  _entryTestRes = null;
+              onApply: (picked) {
+                final saveNow = picked['save_immediately'] == '1';
+                setState(() {
+                  if ((picked['entry'] ?? '').isNotEmpty) {
+                    _entryRtsp.text = picked['entry']!;
+                    _entryTestRes = null;
+                  }
+                  if ((picked['entry_rear'] ?? '').isNotEmpty) {
+                    _entryRearRtsp.text = picked['entry_rear']!;
+                    _entryRearTestRes = null;
+                  }
+                  if ((picked['exit'] ?? '').isNotEmpty) {
+                    _exitRtsp.text = picked['exit']!;
+                    _exitTestRes = null;
+                  }
+                  if ((picked['exit_rear'] ?? '').isNotEmpty) {
+                    _exitRearRtsp.text = picked['exit_rear']!;
+                    _exitRearTestRes = null;
+                  }
+                  if ((picked['side_left'] ?? '').isNotEmpty) {
+                    _sideLeftRtsp.text = picked['side_left']!;
+                    _sideLeftTestRes = null;
+                    _sideCamerasEnabled = true;
+                  }
+                  if ((picked['side_right'] ?? '').isNotEmpty) {
+                    _sideRightRtsp.text = picked['side_right']!;
+                    _sideRightTestRes = null;
+                    _sideCamerasEnabled = true;
+                  }
+                  _showWizard = false;
+                  _statusErr = false;
+                  _statusMsg = saveNow
+                      ? 'Kamera adresleri aktarılıyor ve kaydediliyor...'
+                      : 'Kamera adresleri aktarıldı. Uygulamak için "Kaydet" butonuna basın.';
+                });
+                if (saveNow) {
+                  _save();
                 }
-                if ((picked['entry_rear'] ?? '').isNotEmpty) {
-                  _entryRearRtsp.text = picked['entry_rear']!;
-                  _entryRearTestRes = null;
-                }
-                if ((picked['exit'] ?? '').isNotEmpty) {
-                  _exitRtsp.text = picked['exit']!;
-                  _exitTestRes = null;
-                }
-                if ((picked['exit_rear'] ?? '').isNotEmpty) {
-                  _exitRearRtsp.text = picked['exit_rear']!;
-                  _exitRearTestRes = null;
-                }
-                _showWizard = false;
-                _statusErr = false;
-                _statusMsg = 'Kamera adresleri aktarıldı. Uygulamak için "Kaydet" butonuna basın.';
-              }),
+              },
             ),
           ),
       ],
